@@ -72,6 +72,50 @@ const SessionStopwatch = React.memo(({
   return <>{formatTimeSeconds(elapsedSeconds)}</>;
 });
 
+const BLITZ_MIN_DURATION_MS = 10 * 60 * 1000;
+
+const BlitzCountdownTimer = React.memo(({
+  startTime,
+  totalCountingDurationMs,
+  lastTimerStart,
+  isSuspended
+}: {
+  startTime?: string;
+  totalCountingDurationMs?: number;
+  lastTimerStart?: string;
+  isSuspended?: boolean;
+}) => {
+  const computeRemainingMs = () => {
+    const startMs = startTime ? new Date(startTime).getTime() : NaN;
+    const elapsedFromStart = !isNaN(startMs) ? Math.max(0, Date.now() - startMs) : 0;
+    const countingMs = (totalCountingDurationMs || 0) + (!isSuspended && lastTimerStart ? Math.max(0, Date.now() - new Date(lastTimerStart).getTime()) : 0);
+    const effectiveElapsed = Math.max(elapsedFromStart, countingMs);
+    return Math.max(0, BLITZ_MIN_DURATION_MS - effectiveElapsed);
+  };
+
+  const [remainingMs, setRemainingMs] = useState<number>(computeRemainingMs);
+
+  useEffect(() => {
+    setRemainingMs(computeRemainingMs());
+    const interval = setInterval(() => {
+      const next = computeRemainingMs();
+      setRemainingMs(next);
+      if (next <= 0) {
+        clearInterval(interval);
+      }
+    }, 1000);
+    return () => clearInterval(interval);
+  }, [startTime, totalCountingDurationMs, lastTimerStart, isSuspended]);
+
+  if (remainingMs <= 0) {
+    return <span>00:00 (Liberado)</span>;
+  }
+  const totalSec = Math.ceil(remainingMs / 1000);
+  const mins = Math.floor(totalSec / 60).toString().padStart(2, '0');
+  const secs = (totalSec % 60).toString().padStart(2, '0');
+  return <span>{mins}:{secs}</span>;
+});
+
 function useIsMobileViewport(): boolean {
   const [isMobile, setIsMobile] = useState(() => {
     if (typeof window === 'undefined' || !window.matchMedia) return false;
@@ -759,6 +803,55 @@ export default function ConferenteView({
 
   // Load photos ONLY when switching activeSession.id (not on every quantity keypress)
   const activeSessionId = activeSession?.id || null;
+
+  // Determine whether the active session is under Blitz de Refugo
+  const isActiveSessionBlitz = useMemo(() => {
+    if (!activeSession) return false;
+    if (activeSession.isBlitz) return true;
+    const sessionMapNorm = normalizeMapCode(activeSession.routeMap || '').toUpperCase();
+    const memberMaps = (activeSession.unifiedMaps && activeSession.unifiedMaps.length > 0)
+      ? activeSession.unifiedMaps.map(m => normalizeMapCode(m).toUpperCase())
+      : (activeSession.routeMap || '').split('+').map(m => normalizeMapCode(m).toUpperCase());
+    return (importedRoutes || []).some(r => {
+      if (!r || !r.isBlitz) return false;
+      const rNorm = normalizeMapCode(r.routeMap).toUpperCase();
+      return rNorm === sessionMapNorm || memberMaps.includes(rNorm);
+    });
+  }, [activeSession?.id, activeSession?.isBlitz, activeSession?.routeMap, activeSession?.unifiedMaps, importedRoutes]);
+
+  const totalSessionRefugoQty = useMemo(() => {
+    if (!activeSession?.refugos) return 0;
+    return activeSession.refugos.reduce((sum, r) => sum + (Number(r.qty) || 0), 0);
+  }, [activeSession?.refugos]);
+
+  const getSessionElapsedMs = (session: AuditSession | null): number => {
+    if (!session) return 0;
+    const fallbackStart = session.startTime || session.history?.[0]?.timestamp || session.lastTimerStart;
+    const startMs = fallbackStart ? new Date(fallbackStart).getTime() : NaN;
+    const elapsedFromStart = !isNaN(startMs) ? Math.max(0, Date.now() - startMs) : 0;
+    const countingMs = (session.totalCountingDurationMs || 0) + (!session.isSuspended && session.lastTimerStart ? Math.max(0, Date.now() - new Date(session.lastTimerStart).getTime()) : 0);
+    return Math.max(elapsedFromStart, countingMs);
+  };
+
+  const [isBlitzMinTimeReached, setIsBlitzMinTimeReached] = useState<boolean>(true);
+  useEffect(() => {
+    if (!activeSession || !isActiveSessionBlitz) {
+      setIsBlitzMinTimeReached(true);
+      return;
+    }
+    const elapsed = getSessionElapsedMs(activeSession);
+    if (elapsed >= BLITZ_MIN_DURATION_MS) {
+      setIsBlitzMinTimeReached(true);
+      return;
+    }
+    setIsBlitzMinTimeReached(false);
+    const remaining = BLITZ_MIN_DURATION_MS - elapsed + 100;
+    const timer = setTimeout(() => {
+      setIsBlitzMinTimeReached(true);
+    }, remaining);
+    return () => clearTimeout(timer);
+  }, [activeSession?.id, activeSession?.startTime, activeSession?.totalCountingDurationMs, isActiveSessionBlitz]);
+
   useEffect(() => {
     if (activeSessionId && activeSession) {
       loadSessionPhotos(activeSessionId);
@@ -1140,23 +1233,71 @@ export default function ConferenteView({
     const mapUpper = mCode.trim().toUpperCase();
     const mapNorm = normalizeMapCode(mCode).toUpperCase();
     const openItem = openRoutesList.find(x => x.routeMap.toUpperCase() === mapUpper || normalizeMapCode(x.routeMap).toUpperCase() === mapNorm);
-    if (openItem) {
-      return { plate: openItem.plate, driverName: openItem.driverName, driverId: (openItem as any).driverId, helperName: openItem.helperName };
-    }
     const impItem = importedRoutes.find(x => x.routeMap.toUpperCase() === mapUpper || normalizeMapCode(x.routeMap).toUpperCase() === mapNorm);
+    if (openItem) {
+      return {
+        plate: openItem.plate,
+        driverName: openItem.driverName,
+        driverId: (openItem as any).driverId || impItem?.driverId,
+        helperId: impItem?.helperId || openItem.audit?.helperId,
+        helperName: openItem.helperName || impItem?.helperName
+      };
+    }
     if (impItem) {
       return { 
         plate: impItem.plate, 
         driverName: (impItem as any).driverName || (impItem.driverId ? getDriverName(impItem.driverId) : undefined),
         driverId: impItem.driverId,
+        helperId: impItem.helperId,
         helperName: impItem.helperName
       };
     }
     const audItem = audits.find(a => a.routeMap.toUpperCase() === mapUpper || normalizeMapCode(a.routeMap).toUpperCase() === mapNorm);
     if (audItem) {
-      return { plate: audItem.plate, driverName: getDriverName(audItem.driverId), driverId: audItem.driverId };
+      return {
+        plate: audItem.plate,
+        driverName: getDriverName(audItem.driverId),
+        driverId: audItem.driverId,
+        helperId: audItem.helperId,
+        helperName: audItem.tempHelperName || (audItem.helperId ? getHelperName(audItem.helperId) : undefined)
+      };
     }
     return undefined;
+  };
+
+  const autoSelectHelperForRoute = (routeInfo: { helperId?: string; helperName?: string } | null | undefined) => {
+    if (!routeInfo) {
+      setHelperId('');
+      setTempHelperName('');
+      return;
+    }
+    const hId = routeInfo.helperId;
+    const hName = routeInfo.helperName;
+
+    if (hId && hId !== 'solicitar_cadastro') {
+      const byId = drivers.find(d => d.id.toUpperCase() === hId.trim().toUpperCase());
+      if (byId) {
+        setHelperId(byId.id);
+        setTempHelperName('');
+        return;
+      }
+    }
+    if (hName && hName !== 'Sem ajudante' && hName !== 'Não informado' && hName !== 'N/A') {
+      const removeAccents = (str: string) => (str || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim().toUpperCase();
+      const target = removeAccents(hName);
+      const byName = drivers.find(d => d.role === 'AJUDANTE' && removeAccents(d.name) === target)
+        || drivers.find(d => removeAccents(d.name).includes(target) || target.includes(removeAccents(d.name)));
+      if (byName) {
+        setHelperId(byName.id);
+        setTempHelperName('');
+        return;
+      }
+      setHelperId('solicitar_cadastro');
+      setTempHelperName(hName.trim().toUpperCase());
+      return;
+    }
+    setHelperId('');
+    setTempHelperName('');
   };
 
   const handleAddMapTag = (value: string) => {
@@ -1187,9 +1328,8 @@ export default function ConferenteView({
       const firstInfo = findMapInfo(next[0]);
       if (firstInfo) {
         autoSelectDriverForRoute({ driverId: firstInfo.driverId, driverName: firstInfo.driverName });
-        if (firstInfo.helperName && !helperId) {
-          const foundHelper = drivers.find(d => d.role === 'AJUDANTE' && d.name.toLowerCase() === firstInfo.helperName?.toLowerCase());
-          if (foundHelper) setHelperId(foundHelper.id);
+        if (!helperId) {
+          autoSelectHelperForRoute({ helperId: firstInfo.helperId, helperName: firstInfo.helperName });
         }
       }
 
@@ -1212,6 +1352,7 @@ export default function ConferenteView({
         setPlate('');
         setDriverId('');
         setHelperId('');
+        setTempHelperName('');
       } else {
         const plates = next.map(m => findMapInfo(m)?.plate).filter(Boolean) as string[];
         const uniquePlates = Array.from(new Set(plates));
@@ -1220,6 +1361,7 @@ export default function ConferenteView({
         const firstInfo = findMapInfo(next[0]);
         if (firstInfo) {
           autoSelectDriverForRoute({ driverId: firstInfo.driverId, driverName: firstInfo.driverName });
+          autoSelectHelperForRoute({ helperId: firstInfo.helperId, helperName: firstInfo.helperName });
         }
       }
 
@@ -1249,6 +1391,7 @@ export default function ConferenteView({
         setPlate('');
         setDriverId('');
         setHelperId('');
+        setTempHelperName('');
       } else {
         setRouteMap(next.join(' + '));
 
@@ -1257,10 +1400,11 @@ export default function ConferenteView({
         const uniquePlates = Array.from(new Set(plates));
         setPlate(uniquePlates.join(' / '));
 
-        // Find driver of the first selected route
+        // Find driver & helper of the first selected route
         const firstInfo = findMapInfo(next[0]);
         if (firstInfo) {
           autoSelectDriverForRoute({ driverId: firstInfo.driverId, driverName: firstInfo.driverName });
+          autoSelectHelperForRoute({ helperId: firstInfo.helperId, helperName: firstInfo.helperName });
         }
       }
 
@@ -1638,6 +1782,7 @@ export default function ConferenteView({
         return r?.isBlitz;
       });
 
+      const routeHelperNameFallback = matchingRoutesForDate.find(r => r.helperName)?.helperName?.trim().toUpperCase();
       const newSession: AuditSession = {
         id: 'aud_' + Date.now(),
         routeMap: finalRouteMap,
@@ -1646,6 +1791,8 @@ export default function ConferenteView({
         exchangePlate: exchangePlate.trim().toUpperCase() || undefined,
         driverId: finalDriverId,
         helperId: finalHelperId || undefined,
+        tempDriverName: tempDriverName.trim() ? tempDriverName.trim().toUpperCase() : undefined,
+        tempHelperName: tempHelperName.trim() ? tempHelperName.trim().toUpperCase() : (!finalHelperId ? routeHelperNameFallback : undefined),
         arrivalKm: Number(arrivalKm),
         arrivalDate: new Date().toISOString().split('T')[0],
         routeDate: resolvedRouteDate,
@@ -2016,6 +2163,26 @@ export default function ConferenteView({
       debouncedAuditSaveTimerRef.current = null;
     }
     pendingAuditSessionRef.current = null;
+
+    // Double-check Blitz rules (mandatory refugo pointing + 10 min minimum duration)
+    const refugosTotal = (activeSession.refugos || []).reduce((sum, r) => sum + (Number(r.qty) || 0), 0);
+    if (refugosTotal <= 0) {
+      setShowBlitzModal(false);
+      alert('BLITZ DE REFUGO OBRIGATÓRIA: Você deve realizar o apontamento de pelo menos 1 refugo/avaria na seção "Refugo & Avarias de Ativos de Giro" antes de encaminhar para análise.');
+      document.getElementById('section_refugos_ag')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      return;
+    }
+
+    const elapsedMs = getSessionElapsedMs(activeSession);
+    if (elapsedMs < BLITZ_MIN_DURATION_MS) {
+      const remainingSec = Math.ceil((BLITZ_MIN_DURATION_MS - elapsedMs) / 1000);
+      const mins = Math.floor(remainingSec / 60).toString().padStart(2, '0');
+      const secs = (remainingSec % 60).toString().padStart(2, '0');
+      setShowBlitzModal(false);
+      alert(`TEMPO MÍNIMO DE BLITZ (10 MINUTOS): Este mapa está em Blitz de Refugo e só pode ser encaminhado para análise após 10 minutos do início da conferência. Aguarde ${mins}:${secs}.`);
+      return;
+    }
+
     const latestAudit = audits.find(a => a.id === activeSession.id);
     if (latestAudit && (latestAudit.status === 'finalizado_ok' || latestAudit.status === 'finalizado_divergente') && !latestAudit.reopened && !latestAudit.reopeningRequested) {
       alert(`O mapa ${latestAudit.routeMap} já foi finalizado pela conciliação fiscal. Esta tela será fechada para evitar alteração indevida.`);
@@ -2031,9 +2198,44 @@ export default function ConferenteView({
       const now = new Date().toISOString();
       const nextStatus = isReconferindo ? 'recontagem_finalizada' : 'conferido_fisico';
       const actionText = isReconferindo ? 'Reconferência Física Finalizada' : 'Conferência Física Finalizada';
+
+      // Auto-associate any captured refugoPhotos to the refugos in the session
+      let updatedRefugos = [...(activeSession.refugos || [])];
+      if (refugoPhotos.length > 0 && updatedRefugos.length > 0) {
+        const savedPhotoIds: string[] = [];
+        for (let pIdx = 0; pIdx < refugoPhotos.length; pIdx++) {
+          const photo = refugoPhotos[pIdx];
+          const savedRecord = await savePhotoRecordToDb(
+            photo,
+            `ref_batch_${Date.now()}_${pIdx}`,
+            `Refugo Blitz (${updatedRefugos.length} itens)`,
+            'refugo'
+          );
+          if (savedRecord) {
+            savedPhotoIds.push(savedRecord.id);
+          }
+        }
+
+        if (savedPhotoIds.length > 0) {
+          updatedRefugos = updatedRefugos.map((ref, index) => {
+            const photoId = savedPhotoIds[index % savedPhotoIds.length] || savedPhotoIds[0];
+            return { ...ref, photoId, photoUrl: undefined };
+          });
+        }
+      }
+
+      const countedGarrafeiras = (activeSession.assets || []).reduce((sum, a) => {
+        const code = getAssetCode(a.assetId, a.assetName);
+        if (['899599', '188005', '863059'].includes(code) || a.assetName.toUpperCase().includes('GARRAFEIRA')) {
+          return sum + ((a.rePhysicalQty !== undefined ? a.rePhysicalQty : a.physicalQty) || 0);
+        }
+        return sum;
+      }, 0);
+      const effectiveBoxesChecked = Math.max(1, Number(blitzBoxesChecked) || countedGarrafeiras || 10);
+
       const detailsText = isReconferindo 
-        ? `Re-conferido com ${sessionPhotos.length} fotos salvas como prova. Veículo em blitz.` 
-        : `Aguardando validação fiscal. Veículo em blitz.`;
+        ? `Re-conferido com ${sessionPhotos.length} fotos salvas como prova. Blitz de Refugo (${effectiveBoxesChecked} cx vistoriadas, ${refugosTotal} un refugadas).` 
+        : `Aguardando validação fiscal. Blitz de Refugo (${effectiveBoxesChecked} cx vistoriadas, ${refugosTotal} un refugadas).`;
 
       let finalDurationMs = activeSession.totalCountingDurationMs || 0;
       if (!activeSession.isSuspended && activeSession.lastTimerStart) {
@@ -2051,8 +2253,10 @@ export default function ConferenteView({
 
       const finalizedSession: AuditSession = {
         ...activeSession,
-        blitzBoxesChecked: 0,
-        blitzAvariasFound: 0,
+        isBlitz: true,
+        blitzBoxesChecked: effectiveBoxesChecked,
+        blitzAvariasFound: refugosTotal,
+        refugos: updatedRefugos,
         items: getMergedFinalItems(activeSession),
         status: nextStatus,
         reopened: wasReopenedFlow ? true : activeSession.reopened,
@@ -2097,8 +2301,8 @@ export default function ConferenteView({
           read: false,
           title: isReconferindo ? 'Recontagem Finalizada (Blitz)' : 'Veículo Conferido (Blitz)',
           message: isReconferindo 
-            ? `O conferente ${currentUser.name} finalizou a recontagem com blitz do mapa ${activeSession.routeMap} (${activeSession.plate}).`
-            : `O conferente ${currentUser.name} finalizou a conferência física com blitz do mapa ${activeSession.routeMap} (${activeSession.plate}).`,
+            ? `O conferente ${currentUser.name} finalizou a recontagem com blitz do mapa ${activeSession.routeMap} (${activeSession.plate}) com ${refugosTotal} un de refugo apontado.`
+            : `O conferente ${currentUser.name} finalizou a conferência física com blitz do mapa ${activeSession.routeMap} (${activeSession.plate}) com ${refugosTotal} un de refugo apontado.`,
           targetRole: 'auxiliar_logistica'
         };
         updatedAlerts = [newAlert, ...fiscalAlerts];
@@ -2150,7 +2354,7 @@ export default function ConferenteView({
       setIsFinishingAudit(false);
 
       if (syncRes.syncedToServer) {
-        alert(`Conferência e Blitz finalizadas com sucesso! Rota ${activeSession.routeMap} enviada imediatamente para conciliação fiscal.`);
+        alert(`Conferência e Blitz finalizadas com sucesso! (${refugosTotal} un de refugo apontadas). Rota ${activeSession.routeMap} enviada imediatamente para conciliação fiscal.`);
       } else {
         alert(`Conferência e Blitz salvas no dispositivo! Aguardando estabilização da internet para aparecer na conciliação fiscal da rota ${activeSession.routeMap}.`);
       }
@@ -2178,21 +2382,40 @@ export default function ConferenteView({
       setActiveSession(null);
       return;
     }
-    
-    // Check if the route is a blitz route and hasn't had the blitz data entered yet
-    const sessionMapNorm = normalizeMapCode(activeSession.routeMap).toUpperCase();
-    const memberMaps = (activeSession.unifiedMaps && activeSession.unifiedMaps.length > 0)
-      ? activeSession.unifiedMaps.map(m => normalizeMapCode(m).toUpperCase())
-      : activeSession.routeMap.split('+').map(m => normalizeMapCode(m).toUpperCase());
-    const matchingRoute = (importedRoutes || []).find(r => {
-      const rNorm = normalizeMapCode(r.routeMap).toUpperCase();
-      return (rNorm === sessionMapNorm || memberMaps.includes(rNorm)) && r.isBlitz;
-    });
-    if (matchingRoute && activeSession.blitzBoxesChecked === undefined) {
-      setBlitzBoxesChecked(10);
-      setBlitzAvariasFound(0);
-      setShowBlitzModal(true);
-      return;
+
+    // Strict Blitz de Refugo enforcement:
+    // 1. Mandatory refugo pointing whenever Blitz is on the map
+    // 2. Minimum 10 minutes elapsed after starting the conference before forwarding to analysis
+    if (isActiveSessionBlitz) {
+      const refugosTotal = (activeSession.refugos || []).reduce((sum, r) => sum + (Number(r.qty) || 0), 0);
+      if (refugosTotal <= 0) {
+        alert('BLITZ DE REFUGO OBRIGATÓRIA: Este mapa possui Blitz de Refugo ativa. Realize o apontamento de pelo menos 1 refugo/avaria na seção "Refugo & Avarias de Ativos de Giro" antes de encaminhar para análise.');
+        document.getElementById('section_refugos_ag')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        return;
+      }
+
+      const elapsedMs = getSessionElapsedMs(activeSession);
+      if (elapsedMs < BLITZ_MIN_DURATION_MS) {
+        const remainingSec = Math.ceil((BLITZ_MIN_DURATION_MS - elapsedMs) / 1000);
+        const mins = Math.floor(remainingSec / 60).toString().padStart(2, '0');
+        const secs = (remainingSec % 60).toString().padStart(2, '0');
+        alert(`BLOQUEIO DE TEMPO DA BLITZ DE REFUGO: Para garantir o rebatimento completo das caixas, você só pode encaminhar para análise 10 minutos após iniciar a conferência.\n\nTempo restante: ${mins}:${secs}`);
+        return;
+      }
+
+      if (activeSession.blitzBoxesChecked === undefined) {
+        const countedGarrafeiras = (activeSession.assets || []).reduce((sum, a) => {
+          const code = getAssetCode(a.assetId, a.assetName);
+          if (['899599', '188005', '863059'].includes(code) || a.assetName.toUpperCase().includes('GARRAFEIRA')) {
+            return sum + ((a.rePhysicalQty !== undefined ? a.rePhysicalQty : a.physicalQty) || 0);
+          }
+          return sum;
+        }, 0);
+        setBlitzBoxesChecked(countedGarrafeiras > 0 ? countedGarrafeiras : 10);
+        setBlitzAvariasFound(refugosTotal);
+        setShowBlitzModal(true);
+        return;
+      }
     }
 
     const isReconferindo = activeSession.status === 'reconferencia';
@@ -4196,45 +4419,59 @@ export default function ConferenteView({
           </div>
 
           {/* Blitz de Refugo warning banner */}
-          {(() => {
-            const sessionMapNorm = normalizeMapCode(activeSession.routeMap).toUpperCase();
-            const memberMaps = (activeSession.unifiedMaps && activeSession.unifiedMaps.length > 0)
-              ? activeSession.unifiedMaps.map(m => normalizeMapCode(m).toUpperCase())
-              : activeSession.routeMap.split('+').map(m => normalizeMapCode(m).toUpperCase());
-            const matchingRoute = (importedRoutes || []).find(r => {
-              const rNorm = normalizeMapCode(r.routeMap).toUpperCase();
-              return (rNorm === sessionMapNorm || memberMaps.includes(rNorm)) && r.isBlitz;
-            });
-            if (matchingRoute?.isBlitz) {
-              return (
-                <div className="bg-red-50 border-l-4 border-red-600 rounded-xl p-5 text-slate-950 shadow-xs space-y-4">
-                  <div className="flex items-start space-x-3">
-                    <AlertCircle className="h-6 w-6 text-red-600 shrink-0 mt-0.5" />
-                    <div>
-                      <strong className="text-red-900 block font-sans text-sm uppercase tracking-wider font-bold">🚨 VEÍCULO EM BLITZ DE REFUGO (2x por Dia) 🚨</strong>
-                      <p className="text-xs text-slate-700 mt-1 leading-relaxed">
-                        Este veículo foi sorteado hoje na escala circular diária. O conferente tem o dever obrigatório de <strong>rebater todas as caixas</strong> buscando encontrar refugo oculto da rota (bicadas, sujeiras, tampadas, garrafeira quebrada, etc.).
-                      </p>
-                      <p className="text-xs font-bold text-red-950 mt-1 font-mono">
-                        ⚠️ ATENÇÃO: Faça uma varredura física completa e minuciosa! Insira todos os refugos encontrados na aba abaixo.
-                      </p>
-                    </div>
-                  </div>
-
-                  <div className="bg-red-50/50 p-4 rounded-lg border border-red-200 mt-3">
-                    <h4 className="text-xs font-bold text-red-900 uppercase tracking-wider mb-2 flex items-center gap-1.5 font-sans">
-                      <Sparkles className="h-3.5 w-3.5 text-red-600 animate-spin-slow" />
-                      Blitz de Refugo Ativa
-                    </h4>
-                    <p className="text-xs text-slate-700 leading-relaxed font-sans">
-                      Este veículo está sob auditoria circular obrigatória hoje. O conferente tem o dever de inspecionar fisicamente e registrar qualquer refugo ou avaria encontrada diretamente na aba <strong>"Refugos e Avarias"</strong> abaixo.
+          {isActiveSessionBlitz && (
+            <div className="bg-red-50 border-l-4 border-red-600 rounded-xl p-5 text-slate-950 shadow-xs space-y-3" id="blitz_warning_banner">
+              <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
+                <div className="flex items-start space-x-3">
+                  <AlertCircle className="h-6 w-6 text-red-600 shrink-0 mt-0.5" />
+                  <div>
+                    <strong className="text-red-900 block font-sans text-sm uppercase tracking-wider font-bold">
+                      🚨 VEÍCULO EM BLITZ DE REFUGO OBRIGATÓRIA 🚨
+                    </strong>
+                    <p className="text-xs text-slate-700 mt-1 leading-relaxed">
+                      Este mapa está marcado em <strong>Blitz de Refugo</strong>. É obrigatório realizar o apontamento de refugo na seção <strong>"Refugo & Avarias de Ativos de Giro"</strong> e aguardar no mínimo <strong>10 minutos após iniciar a conferência</strong> para encaminhar para análise.
                     </p>
                   </div>
                 </div>
-              );
-            }
-            return null;
-          })()}
+                <div className="bg-white border border-red-200 rounded-xl px-3.5 py-2 shrink-0 text-center shadow-2xs">
+                  <span className="text-[9px] font-bold uppercase tracking-wider text-red-500 block font-mono">
+                    Liberação (10 min)
+                  </span>
+                  <span className={`font-mono text-sm font-black ${isBlitzMinTimeReached ? 'text-emerald-600' : 'text-red-700'}`}>
+                    <BlitzCountdownTimer
+                      startTime={activeSession.startTime || activeSession.history?.[0]?.timestamp}
+                      totalCountingDurationMs={activeSession.totalCountingDurationMs}
+                      lastTimerStart={activeSession.lastTimerStart}
+                      isSuspended={activeSession.isSuspended}
+                    />
+                  </span>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+                <div className={`px-3 py-2 rounded-lg border text-xs font-bold flex items-center justify-between ${
+                  totalSessionRefugoQty > 0
+                    ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
+                    : 'bg-white border-red-300 text-red-800'
+                }`}>
+                  <span>1. Apontamento de Refugo</span>
+                  <span className="font-mono">
+                    {totalSessionRefugoQty > 0 ? `✓ ${totalSessionRefugoQty} un` : '✗ Pendente'}
+                  </span>
+                </div>
+                <div className={`px-3 py-2 rounded-lg border text-xs font-bold flex items-center justify-between ${
+                  isBlitzMinTimeReached
+                    ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
+                    : 'bg-amber-50 border-amber-300 text-amber-900'
+                }`}>
+                  <span>2. Tempo Mínimo (10 min)</span>
+                  <span className="font-mono">
+                    {isBlitzMinTimeReached ? '✓ Liberado' : '⏳ Em contagem'}
+                  </span>
+                </div>
+              </div>
+            </div>
+          )}
 
           {/* Re-audit warning */}
           {activeSession.status === 'reconferencia' && (
@@ -5229,11 +5466,24 @@ export default function ConferenteView({
               </div>
 
               {/* SEÇÃO REFUGOS DE ATIVOS DE GIRO */}
-              <div className="bg-white rounded-xl border border-slate-200 shadow-sm p-6 space-y-4" id="section_refugos_ag">
-                <div className="border-b border-slate-100 pb-3 flex items-center justify-between">
+              <div className={`bg-white rounded-xl border shadow-sm p-6 space-y-4 ${
+                isActiveSessionBlitz && totalSessionRefugoQty <= 0
+                  ? 'border-red-400 ring-2 ring-red-200'
+                  : 'border-slate-200'
+              }`} id="section_refugos_ag">
+                <div className="border-b border-slate-100 pb-3 flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center space-x-2">
                     <span className="bg-red-500 text-white text-xs px-2.5 py-0.5 rounded-full font-sans uppercase font-extrabold">Refugos AG</span>
                     <h3 className="font-sans font-bold text-slate-950 text-sm uppercase">Refugo & Avarias de Ativos de Giro</h3>
+                    {isActiveSessionBlitz && (
+                      <span className={`text-[10px] font-black uppercase px-2 py-0.5 rounded-full border ${
+                        totalSessionRefugoQty > 0
+                          ? 'bg-emerald-50 text-emerald-700 border-emerald-300'
+                          : 'bg-red-600 text-white border-red-700 animate-pulse'
+                      }`}>
+                        {totalSessionRefugoQty > 0 ? `✓ Blitz Apontada (${totalSessionRefugoQty} un)` : 'Obrigatório na Blitz'}
+                      </span>
+                    )}
                   </div>
                   <span className="text-[10px] text-slate-400 font-mono">Registro e Evidenciamento por Câmera</span>
                 </div>
@@ -5476,6 +5726,44 @@ export default function ConferenteView({
 
               {/* Action Operations Card with obligatoriness logic display */}
               <div className="bg-slate-50 p-5 rounded-xl border border-slate-200 flex flex-col space-y-3 shadow-inner">
+                {isActiveSessionBlitz && (
+                  <div className={`border rounded-lg p-3 text-xxs font-sans flex items-start space-x-2 ${
+                    totalSessionRefugoQty > 0 && isBlitzMinTimeReached
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-950'
+                      : 'bg-red-50 border-red-200 text-red-950'
+                  }`}>
+                    <ShieldCheck className={`h-4 w-4 shrink-0 mt-0.5 ${
+                      totalSessionRefugoQty > 0 && isBlitzMinTimeReached ? 'text-emerald-600' : 'text-red-600'
+                    }`} />
+                    <div className="space-y-1 flex-1">
+                      <strong className="uppercase block">TRAVA DE BLITZ DE REFUGO ATIVA NO MAPA:</strong>
+                      <div className={totalSessionRefugoQty > 0 ? 'text-emerald-700 font-bold' : 'text-red-700 font-bold'}>
+                        {totalSessionRefugoQty > 0
+                          ? `✓ Apontamento de refugo realizado (${totalSessionRefugoQty} un registradas).`
+                          : '✗ Pendente: aponte os refugos encontrados na seção acima para liberar o envio.'}
+                      </div>
+                      <div className={isBlitzMinTimeReached ? 'text-emerald-700 font-bold' : 'text-amber-800 font-bold'}>
+                        {isBlitzMinTimeReached ? (
+                          '✓ Tempo mínimo de 10 minutos após início da conferência atingido.'
+                        ) : (
+                          <span>
+                            ⏳ Liberação para análise em:{' '}
+                            <span className="font-mono font-black">
+                              <BlitzCountdownTimer
+                                startTime={activeSession.startTime || activeSession.history?.[0]?.timestamp}
+                                totalCountingDurationMs={activeSession.totalCountingDurationMs}
+                                lastTimerStart={activeSession.lastTimerStart}
+                                isSuspended={activeSession.isSuspended}
+                              />
+                            </span>{' '}
+                            (mínimo 10 min obrigatórios)
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
                 {activeSession.status === 'reconferencia' && (
                   <div className="bg-red-50 border border-red-200 rounded-lg p-3 text-red-900 text-xxs font-sans flex items-start space-x-1.5">
                     <AlertCircle className="h-3.5 w-3.5 shrink-0 text-red-600 mt-0.5" />
@@ -5496,31 +5784,43 @@ export default function ConferenteView({
                   Ao finalizar, sua contagem física será travada e disponibilizada para reconciliação fiscal do auxiliar de logística.
                 </span>
                 
-                <button
-                  type="button"
-                  disabled={isFinishingAudit}
-                  onClick={handleFinishPhysicalAudit}
-                  className={`w-full text-white font-bold py-3.5 px-4 rounded-lg shadow-md transition-all flex items-center justify-center space-x-2 text-base ${
-                    isFinishingAudit
-                      ? 'bg-emerald-700/80 cursor-wait opacity-90'
-                      : activeSession.status === 'reconferencia' && sessionPhotos.length === 0
-                        ? 'bg-red-400 cursor-not-allowed opacity-80'
-                        : 'bg-emerald-600 hover:bg-emerald-700 cursor-pointer'
-                  }`}
-                >
-                  {isFinishingAudit ? (
-                    <RefreshCw className="h-5 w-5 animate-spin" />
-                  ) : (
-                    <UserCheck className="h-5 w-5" />
-                  )}
-                  <span>
-                    {isFinishingAudit
-                      ? 'Sincronizando com a central...'
-                      : activeSession.status === 'reconferencia'
-                        ? 'Enviar Reconferência Física'
-                        : 'Enviar Conferência Física'}
-                  </span>
-                </button>
+                {(() => {
+                  const blockedByBlitz = isActiveSessionBlitz && (totalSessionRefugoQty <= 0 || !isBlitzMinTimeReached);
+                  const blockedByRecon = activeSession.status === 'reconferencia' && sessionPhotos.length === 0;
+                  return (
+                    <button
+                      type="button"
+                      disabled={isFinishingAudit}
+                      onClick={handleFinishPhysicalAudit}
+                      className={`w-full text-white font-bold py-3.5 px-4 rounded-lg shadow-md transition-all flex items-center justify-center space-x-2 text-base ${
+                        isFinishingAudit
+                          ? 'bg-emerald-700/80 cursor-wait opacity-90'
+                          : (blockedByBlitz || blockedByRecon)
+                            ? 'bg-red-500 hover:bg-red-600 cursor-not-allowed opacity-90'
+                            : 'bg-emerald-600 hover:bg-emerald-700 cursor-pointer'
+                      }`}
+                    >
+                      {isFinishingAudit ? (
+                        <RefreshCw className="h-5 w-5 animate-spin" />
+                      ) : (blockedByBlitz || blockedByRecon) ? (
+                        <Lock className="h-5 w-5" />
+                      ) : (
+                        <UserCheck className="h-5 w-5" />
+                      )}
+                      <span>
+                        {isFinishingAudit
+                          ? 'Sincronizando com a central...'
+                          : blockedByBlitz && totalSessionRefugoQty <= 0
+                            ? 'Bloqueado: Aponte o Refugo da Blitz'
+                            : blockedByBlitz && !isBlitzMinTimeReached
+                              ? 'Bloqueado: Aguarde 10 min de Conferência'
+                              : activeSession.status === 'reconferencia'
+                                ? 'Enviar Reconferência Física'
+                                : 'Enviar Conferência Física'}
+                      </span>
+                    </button>
+                  );
+                })()}
               </div>
 
             </div>
@@ -5698,12 +5998,34 @@ export default function ConferenteView({
               </button>
             </div>
 
-            <div className="p-3.5 sm:p-4 overflow-y-auto flex-1 overscroll-contain text-xs text-slate-600 leading-relaxed font-sans space-y-2">
+            <div className="p-3.5 sm:p-4 overflow-y-auto flex-1 overscroll-contain text-xs text-slate-600 leading-relaxed font-sans space-y-3">
               <p>
-                Este veículo (Placa: <strong>{activeSession?.plate}</strong>, Rota: <strong>{activeSession?.routeMap}</strong>) foi sorteado na escala circular para a realização da <strong>Blitz de Refugo</strong>.
+                Este veículo (Placa: <strong>{activeSession?.plate}</strong>, Rota: <strong>{activeSession?.routeMap}</strong>) realizou a <strong>Blitz de Refugo</strong>.
               </p>
-              <p>
-                O conferente tem o dever de fazer o rebatimento completo das caixas. Certifique-se de que todas as avarias e refugos identificados foram inseridos na aba <strong>"Refugos e Avarias"</strong> antes de prosseguir com a finalização.
+
+              <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 space-y-2">
+                <div>
+                  <label className="block text-[10px] font-bold uppercase text-slate-500 mb-1">
+                    Caixas / Garrafeiras Vistoriadas (Rebatidas) *
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    value={blitzBoxesChecked}
+                    onChange={(e) => setBlitzBoxesChecked(Math.max(1, parseInt(e.target.value, 10) || 1))}
+                    className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-sm font-mono font-bold text-slate-900 focus:ring-2 focus:ring-red-500 outline-none"
+                  />
+                </div>
+                <div className="flex items-center justify-between text-xs pt-1 border-t border-slate-200">
+                  <span className="font-bold text-slate-700">Refugos Apontados no Mapa:</span>
+                  <span className="font-mono font-black text-red-600 bg-red-50 border border-red-200 px-2 py-0.5 rounded">
+                    {totalSessionRefugoQty} un
+                  </span>
+                </div>
+              </div>
+
+              <p className="text-[11px] text-slate-500">
+                Confirme o total de caixas vistoriadas acima para registrar o indicador da Blitz e encaminhar para a análise fiscal.
               </p>
             </div>
 

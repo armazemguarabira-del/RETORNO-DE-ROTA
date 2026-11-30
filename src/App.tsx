@@ -1957,6 +1957,8 @@ export default function App() {
                 onSaveEmpilhadores={handleSaveEmpilhadores}
                 forceTab="dashboard"
                 auditLogs={auditLogs}
+                blitzEntries={blitzEntries}
+                returnForecasts={returnForecasts}
                 customManualHTML={customManualHTML}
                 onSaveCustomManual={handleSaveCustomManual}
                 onResetPlatformData={handleResetPlatformData}
@@ -1988,6 +1990,8 @@ export default function App() {
                 onSaveEmpilhadores={handleSaveEmpilhadores}
                 forceTab="cadastros"
                 auditLogs={auditLogs}
+                blitzEntries={blitzEntries}
+                returnForecasts={returnForecasts}
                 customManualHTML={customManualHTML}
                 onSaveCustomManual={handleSaveCustomManual}
                 onResetPlatformData={handleResetPlatformData}
@@ -2019,6 +2023,8 @@ export default function App() {
                 onSaveEmpilhadores={handleSaveEmpilhadores}
                 forceTab="efd_histograma"
                 auditLogs={auditLogs}
+                blitzEntries={blitzEntries}
+                returnForecasts={returnForecasts}
                 customManualHTML={customManualHTML}
                 onSaveCustomManual={handleSaveCustomManual}
                 onResetPlatformData={handleResetPlatformData}

@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { User, Driver, Vehicle, Product, ActiveAsset, AuditSession, UserRole, ImportedRoute, Vale, CarregamentoProcess, Empilhador, isExemptAsset, getAssetUnitCost } from '../types';
+import { User, Driver, Vehicle, Product, ActiveAsset, AuditSession, UserRole, ImportedRoute, Vale, CarregamentoProcess, Empilhador, BlitzRefugoEntry, ReturnForecast, isExemptAsset, getAssetUnitCost } from '../types';
 import { BarChart3, Users, Truck, ShoppingBag, Plus, Trash2, Shield, Clock, Landmark, Percent, CheckCircle2, AlertTriangle, RefreshCw, Eye, Search, Landmark as BankIcon, HardDrive, Camera, FileSpreadsheet, Sparkles, Check, FileCheck, CircleAlert, Edit, FileText, ZoomIn, ZoomOut, ArrowRight, UploadCloud, XCircle, Folder, Copy, SlidersHorizontal, TrendingUp, Box, Layers, Calendar, Database, Cloud, PlusCircle, X, BookOpen, FileCode, Download, ChevronRight, Award, Trophy, Timer, ChevronDown, ChevronUp } from 'lucide-react';
 import { ImageDB, PhotoRecord } from '../imageDb';
 import { DEFAULT_USERS, DEFAULT_PRODUCTS, DEFAULT_DRIVERS, DEFAULT_VEHICLES, deduplicateUsersComprehensive, normalizePersonName, normalizeUserLogin } from '../data';
@@ -9,6 +9,8 @@ import { DatabaseSwitcher } from './DatabaseSwitcher';
 import { triggerGlobalDatabaseSwitch } from '../utils/databaseScheduler';
 import ExportDataView from './ExportDataView';
 import EfdHistogramaDashboard from './EfdHistogramaDashboard';
+import RefugosAvariasDashboard, { RefugosSubTab } from './RefugosAvariasDashboard';
+import { computeRefugoAnalytics } from '../utils/refugoAnalytics';
 import { EFD_REAL_RECORDS_160 } from '../efdRecords160';
 // @ts-ignore
 import mammoth from 'mammoth';
@@ -34,6 +36,8 @@ interface GestorDashboardProps {
   onSaveCarregamentos?: (carregamentos: CarregamentoProcess[]) => void;
   empilhadores?: Empilhador[];
   onSaveEmpilhadores?: (empilhadores: Empilhador[]) => void;
+  blitzEntries?: BlitzRefugoEntry[];
+  returnForecasts?: ReturnForecast[];
   forceTab?: 'dashboard' | 'cadastros' | 'efd_histograma';
   auditLogs?: any[];
   customManualHTML?: string;
@@ -157,6 +161,8 @@ export default function GestorDashboard({
   onSaveCarregamentos,
   empilhadores = [],
   onSaveEmpilhadores,
+  blitzEntries = [],
+  returnForecasts = [],
   forceTab,
   auditLogs = [],
   customManualHTML = '',
@@ -295,6 +301,7 @@ export default function GestorDashboard({
   const [gestorTab, setGestorTab] = useState<'dashboard' | 'cadastros' | 'sobras_faltas' | 'map_tracking' | 'refugos_dashboard' | 'audit_logs' | 'historico' | 'efd_histograma'>(
     forceTab === 'cadastros' ? 'cadastros' : forceTab === 'efd_histograma' ? 'efd_histograma' : 'dashboard'
   );
+  const [refugosSubTab, setRefugosSubTab] = useState<RefugosSubTab>('visao_geral');
 
   // General Audit and Photo History States
   const [historySearchQuery, setHistorySearchQuery] = useState('');
@@ -1941,137 +1948,18 @@ export default function GestorDashboard({
     return conferenteAnalyticsList.filter(c => (c.name || '').toLowerCase().includes(q) || (c.username || '').toLowerCase().includes(q));
   }, [conferenteAnalyticsList, conferenteSearch]);
 
-  // Calculation of Refugos (Waste/Avarias) statistics for Drivers, Motives tree, and Active Assets (Ativos de Giro)
-  const driverRefugoMap: Record<string, { driverId: string; name: string; totalTripsWithRefugo: number; totalRefugoQty: number; reasons: Record<string, number> }> = {};
-  const assetRefugoMap: Record<string, { assetId: string; assetName: string; totalQty: number; reasons: Record<string, number> }> = {};
-  const globalRefugoMotiveMap: Record<string, number> = {
-    'BICADA EXTERNA': 0,
-    'BICADA INTERNA': 0,
-    'QUEBRADA': 0,
-    'SEGUNDA (OUTRAS EMPRESAS)': 0,
-    'COLORAÇÃO FORA DO PADRÃO': 0,
-    'TAMPADA': 0,
-    'SUJIDADE INTERNA': 0,
-    'SUJIDADE EXTERNA': 0,
-    'GARRAFEIRA QUEBRADA': 0,
-  };
-  let totalRefugosOverallQty = 0;
-
-  audits.forEach(audit => {
-    if (!audit.refugos || audit.refugos.length === 0) return;
-
-    const drvName = drivers.find(d => d.id === audit.driverId)?.name || audit.driverId || 'Motorista Não Cadastrado';
-    const drvId = audit.driverId || 'desconhecido';
-
-    if (!driverRefugoMap[drvId]) {
-      driverRefugoMap[drvId] = {
-        driverId: drvId,
-        name: drvName,
-        totalTripsWithRefugo: 0,
-        totalRefugoQty: 0,
-        reasons: {
-          'BICADA EXTERNA': 0,
-          'BICADA INTERNA': 0,
-          'QUEBRADA': 0,
-          'SEGUNDA (OUTRAS EMPRESAS)': 0,
-          'COLORAÇÃO FORA DO PADRÃO': 0,
-          'TAMPADA': 0,
-          'SUJIDADE INTERNA': 0,
-          'SUJIDADE EXTERNA': 0,
-          'GARRAFEIRA QUEBRADA': 0,
-        }
-      };
-    }
-
-    driverRefugoMap[drvId].totalTripsWithRefugo += 1;
-
-    audit.refugos.forEach(ref => {
-      const q = ref.qty || 0;
-      totalRefugosOverallQty += q;
-      driverRefugoMap[drvId].totalRefugoQty += q;
-      
-      const rName = ref.reason;
-      if (driverRefugoMap[drvId].reasons[rName] !== undefined) {
-        driverRefugoMap[drvId].reasons[rName] += q;
-      } else {
-        driverRefugoMap[drvId].reasons[rName] = q;
-      }
-
-      if (globalRefugoMotiveMap[rName] !== undefined) {
-        globalRefugoMotiveMap[rName] += q;
-      } else {
-        globalRefugoMotiveMap[rName] = q;
-      }
-
-      // Track asset rankings for refugo
-      const aId = ref.assetId || 'desconhecido';
-      const aName = ref.assetName || 'Ativo de Giro Desconhecido';
-      if (!assetRefugoMap[aId]) {
-        assetRefugoMap[aId] = {
-          assetId: aId,
-          assetName: aName,
-          totalQty: 0,
-          reasons: {}
-        };
-      }
-      assetRefugoMap[aId].totalQty += q;
-      assetRefugoMap[aId].reasons[rName] = (assetRefugoMap[aId].reasons[rName] || 0) + q;
-    });
-  });
-
-  const rankedRefugoDrivers = Object.values(driverRefugoMap)
-    .sort((a, b) => b.totalRefugoQty - a.totalRefugoQty);
-
-  const rankedRefugoMotives = Object.entries(globalRefugoMotiveMap)
-    .map(([motive, qty]) => ({
-      motive,
-      qty,
-      percentage: totalRefugosOverallQty > 0 ? (qty / totalRefugosOverallQty) * 100 : 0
-    }))
-    .sort((a, b) => b.qty - a.qty);
-
-  const rankedRefugoAssets = Object.values(assetRefugoMap)
-    .map(asset => ({
-      ...asset,
-      percentage: totalRefugosOverallQty > 0 ? (asset.totalQty / totalRefugosOverallQty) * 100 : 0
-    }))
-    .sort((a, b) => b.totalQty - a.totalQty);
-
-  // Compute Blitz metrics and ranking by license plate (placa)
-  const plateBlitzMap: Record<string, {
-    plate: string;
-    blitzCount: number;
-    boxesChecked: number;
-    avariasFound: number;
-  }> = {};
-
-  let accumulatedBlitzCount = 0;
-  let accumulatedBlitzBoxesChecked = 0;
-  let accumulatedBlitzAvariasFound = 0;
-
-  audits.forEach(audit => {
-    if (audit.blitzBoxesChecked !== undefined) {
-      accumulatedBlitzCount += 1;
-      accumulatedBlitzBoxesChecked += audit.blitzBoxesChecked;
-      accumulatedBlitzAvariasFound += audit.blitzAvariasFound || 0;
-
-      const pl = (audit.plate || 'Desconhecida').trim().toUpperCase();
-      if (!plateBlitzMap[pl]) {
-        plateBlitzMap[pl] = {
-          plate: pl,
-          blitzCount: 0,
-          boxesChecked: 0,
-          avariasFound: 0
-        };
-      }
-      plateBlitzMap[pl].blitzCount += 1;
-      plateBlitzMap[pl].boxesChecked += audit.blitzBoxesChecked;
-      plateBlitzMap[pl].avariasFound += audit.blitzAvariasFound || 0;
-    }
-  });
-
-  const rankedBlitzPlates = Object.values(plateBlitzMap)
-    .sort((a, b) => b.blitzCount - a.blitzCount || b.boxesChecked - a.boxesChecked);
+  // Consolidated Refugo Analytics (no double-counting, integrated Blitz & Helpers, Vehicle % ranking)
+  const refugoSummary = useMemo(
+    () =>
+      computeRefugoAnalytics({
+        audits,
+        drivers,
+        importedRoutes,
+        blitzEntries,
+        returnForecasts
+      }),
+    [audits, drivers, importedRoutes, blitzEntries, returnForecasts]
+  );
 
   const formatDate = (dateStr?: string) => {
     if (!dateStr) return 'Não informada';
@@ -4740,43 +4628,59 @@ export default function GestorDashboard({
 
           {/* VISÃO GERENCIAL DE REFUGOS, PERCENTUAIS E RANKINGS */}
           <div className="bg-white rounded-xl border border-slate-200 shadow-xs p-6 space-y-6" id="gerencia_refugos">
-            <div className="border-b border-slate-100 pb-4 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2">
+            <div className="border-b border-slate-100 pb-4 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
               <div>
                 <h3 className="font-sans font-bold text-base text-slate-900 flex items-center space-x-2">
                   <AlertTriangle className="h-5 w-5 text-red-500" />
-                  <span>Controle de Refugos, Percentuais e Rankings (Visão Gerencial)</span>
+                  <span>Controle de Refugos, Veículos Críticos & Equipes (Visão Gerencial)</span>
                 </h3>
-                <p className="text-xxs text-slate-400 mt-0.5">Motivos de descarte aferidos pelos conferentes separados por motorista com cálculos percentuais automáticos.</p>
+                <p className="text-xxs text-slate-400 mt-0.5">
+                  Indicadores consolidados de refugo (Rotina + Blitz + Liga DPO) com ranking de veículos por percentual de avaria e motoristas/ajudantes envolvidos.
+                </p>
               </div>
-              <span className="text-xs bg-red-100 text-red-800 font-bold px-3 py-1 rounded-full font-sans">
-                Total Geral: {totalRefugosOverallQty} itens refugados
-              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-xs bg-red-100 text-red-800 font-bold px-3 py-1 rounded-md font-mono">
+                  {refugoSummary.totalRefugos} un • {refugoSummary.globalRefugoIndexPct.toFixed(2)}% A.G.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRefugosSubTab('ranking_veiculos');
+                    setGestorTab('refugos_dashboard');
+                  }}
+                  className="text-xs bg-red-600 hover:bg-red-700 text-white font-bold px-3 py-1.5 rounded-lg flex items-center gap-1.5 transition cursor-pointer"
+                >
+                  <Truck className="h-3.5 w-3.5" />
+                  <span>Ranking de Veículos & Ajudantes</span>
+                  <ArrowRight className="h-3.5 w-3.5" />
+                </button>
+              </div>
             </div>
 
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-              
-              {/* Card 1: Motivos de Refugo (Percentuais) */}
-              <div className="lg:col-span-6 bg-slate-50/50 p-5 rounded-xl border border-slate-100 space-y-4">
-                <h4 className="font-sans font-bold text-xs text-slate-800 uppercase tracking-wider">Avarias por Motivo e Percentuais</h4>
-                
-                {rankedRefugoMotives.length === 0 ? (
-                  <div className="text-center py-12 text-slate-400 text-xs italic">
-                    Nenhum refugo ou avaria registrado nesta base de dados.
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+              {/* Card 1: Motivos de Refugo */}
+              <div className="lg:col-span-4 bg-slate-50/50 p-5 rounded-xl border border-slate-100 space-y-4">
+                <h4 className="font-sans font-bold text-xs text-slate-800 uppercase tracking-wider">Avarias por Motivo</h4>
+                {refugoSummary.motiveRanking.length === 0 ? (
+                  <div className="text-center py-10 text-slate-400 text-xs italic">
+                    Nenhum refugo ou avaria registrado.
                   </div>
                 ) : (
-                  <div className="space-y-4">
-                    {rankedRefugoMotives.map((item, idx) => (
-                      <div key={item.motive + idx} className="space-y-1.5">
-                        <div className="flex justify-between items-center text-xs">
-                          <span className="font-sans font-semibold text-slate-800 uppercase text-[10px] bg-white border border-slate-200 px-2 py-0.5 rounded shadow-xs">{item.motive}</span>
-                          <span className="font-mono text-slate-600 font-bold">
-                            {item.qty} un • <strong>{item.percentage.toFixed(1)}%</strong>
+                  <div className="space-y-3 max-h-[340px] overflow-y-auto pr-1">
+                    {refugoSummary.motiveRanking.map((item, idx) => (
+                      <div key={item.motive + idx} className="space-y-1">
+                        <div className="flex justify-between items-center text-xs gap-2">
+                          <span className="font-sans font-semibold text-slate-800 uppercase text-[10px] bg-white border border-slate-200 px-2 py-0.5 rounded truncate">
+                            {item.motive}
+                          </span>
+                          <span className="font-mono text-slate-600 font-bold shrink-0">
+                            {item.qty} un • {item.percentage.toFixed(1)}%
                           </span>
                         </div>
                         <div className="w-full bg-slate-100 h-2 rounded-full overflow-hidden border border-slate-200">
-                          <div 
+                          <div
                             className="bg-red-500 h-full rounded-full transition-all"
-                            style={{ width: `${item.percentage}%` }}
+                            style={{ width: `${Math.max(2, item.percentage)}%` }}
                           />
                         </div>
                       </div>
@@ -4785,39 +4689,117 @@ export default function GestorDashboard({
                 )}
               </div>
 
-              {/* Card 2: Ranking de Motoristas com maior Refugo */}
-              <div className="lg:col-span-6 bg-slate-50/50 p-5 rounded-xl border border-slate-100 space-y-4">
-                <h4 className="font-sans font-bold text-xs text-slate-800 uppercase tracking-wider">Ranking de Motoristas com Maior Percentual de Avarias</h4>
-                
-                {rankedRefugoDrivers.length === 0 ? (
-                  <div className="text-center py-12 text-slate-400 text-xs italic">
-                    Nenhum motorista possui histórico de produtos refugados.
+              {/* Card 2: Ranking de Veículos com Maior % de Refugo */}
+              <div className="lg:col-span-4 bg-slate-50/50 p-5 rounded-xl border border-slate-100 space-y-4">
+                <div className="flex items-center justify-between">
+                  <h4 className="font-sans font-bold text-xs text-slate-800 uppercase tracking-wider">
+                    Veículos c/ Maior % Refugo
+                  </h4>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRefugosSubTab('ranking_veiculos');
+                      setGestorTab('refugos_dashboard');
+                    }}
+                    className="text-[10px] font-bold text-red-600 hover:underline cursor-pointer"
+                  >
+                    Ver todos
+                  </button>
+                </div>
+
+                {refugoSummary.vehicleRanking.length === 0 ? (
+                  <div className="text-center py-10 text-slate-400 text-xs italic">
+                    Nenhum veículo com refugo registrado.
                   </div>
                 ) : (
-                  <div className="space-y-3.5 max-h-[350px] overflow-y-auto pr-1">
-                    {rankedRefugoDrivers.map((drv, idx) => {
-                      const driverNameStr = drivers.find(d => d.id === drv.driverId)?.name || drv.driverId;
-                      const driverPercentage = totalRefugosOverallQty > 0 ? (drv.totalRefugoQty / totalRefugosOverallQty) * 100 : 0;
-                      return (
-                        <div key={drv.driverId + idx} className="bg-white p-3 rounded-lg border border-slate-200 flex items-center justify-between text-xs hover:border-red-300 transition-colors">
-                          <div className="space-y-0.5">
-                            <span className="font-mono text-[10px] font-extrabold text-slate-400 block">{idx + 1}º COLABORADOR</span>
-                            <span className="font-bold text-slate-800 block">{driverNameStr}</span>
-                            <span className="text-[10px] font-mono text-slate-400">Matrícula: {drv.driverId}</span>
+                  <div className="space-y-2.5 max-h-[340px] overflow-y-auto pr-1">
+                    {refugoSummary.vehicleRanking.slice(0, 8).map((veh, idx) => (
+                      <div
+                        key={veh.plate}
+                        className="bg-white p-3 rounded-lg border border-slate-200 text-xs hover:border-red-300 transition-colors space-y-1.5"
+                      >
+                        <div className="flex items-center justify-between">
+                          <div className="flex items-center gap-2">
+                            <span className="font-mono text-[10px] font-extrabold text-slate-400">#{idx + 1}</span>
+                            <span className="bg-slate-900 text-white font-mono font-bold text-[11px] px-2 py-0.5 rounded">
+                              {veh.plate}
+                            </span>
                           </div>
-                          
-                          <div className="text-right">
-                            <span className="text-[10px] text-slate-400 block font-mono">Volume Descartado</span>
-                            <span className="font-bold text-red-600 block">{drv.totalRefugoQty} un</span>
-                            <span className="text-[10px] font-mono bg-red-50 text-red-700 px-1.5 py-0.5 rounded font-extrabold">{driverPercentage.toFixed(1)}% do total</span>
+                          <div className="text-right font-mono">
+                            <span className="font-extrabold text-red-600 block">
+                              {veh.refugoRatePct !== null ? `${veh.refugoRatePct.toFixed(2)}%` : `${veh.shareOfTotalPct.toFixed(1)}% part.`}
+                            </span>
+                            <span className="text-[10px] text-slate-500">{veh.totalRefugoQty} un</span>
                           </div>
                         </div>
-                      );
-                    })}
+                        <div className="text-[10px] text-slate-500 truncate">
+                          Mot: <strong className="text-slate-700">{veh.driversInvolved.map(d => d.name).join(', ') || '-'}</strong>
+                        </div>
+                        <div className="text-[10px] text-slate-500 truncate">
+                          Ajud: <strong className="text-indigo-700">{veh.helpersInvolved.map(h => h.name).join(', ') || 'Sem ajudante'}</strong>
+                        </div>
+                      </div>
+                    ))}
                   </div>
                 )}
               </div>
 
+              {/* Card 3: Motoristas & Ajudantes Envolvidos */}
+              <div className="lg:col-span-4 bg-slate-50/50 p-5 rounded-xl border border-slate-100 space-y-4">
+                <h4 className="font-sans font-bold text-xs text-slate-800 uppercase tracking-wider">
+                  Motoristas & Ajudantes Envolvidos
+                </h4>
+
+                {refugoSummary.driverRanking.length === 0 && refugoSummary.helperRanking.length === 0 ? (
+                  <div className="text-center py-10 text-slate-400 text-xs italic">
+                    Nenhum colaborador vinculado a refugos.
+                  </div>
+                ) : (
+                  <div className="space-y-3 max-h-[340px] overflow-y-auto pr-1">
+                    {refugoSummary.driverRanking.slice(0, 4).map((drv, idx) => (
+                      <div
+                        key={drv.key}
+                        className="bg-white p-3 rounded-lg border border-slate-200 flex items-center justify-between text-xs"
+                      >
+                        <div className="min-w-0 pr-2">
+                          <span className="font-mono text-[9px] font-extrabold text-red-600 uppercase block">
+                            #{idx + 1} Motorista
+                          </span>
+                          <span className="font-bold text-slate-800 block truncate">{drv.name}</span>
+                          <span className="text-[10px] font-mono text-slate-400">
+                            Placas: {drv.platesList.map(p => p.plate).join(', ')}
+                          </span>
+                        </div>
+                        <div className="text-right shrink-0 font-mono">
+                          <span className="font-bold text-red-600 block">{drv.totalRefugoQty} un</span>
+                          <span className="text-[10px] text-slate-500">{drv.shareOfTotalPct.toFixed(1)}%</span>
+                        </div>
+                      </div>
+                    ))}
+
+                    {refugoSummary.helperRanking.slice(0, 4).map((hlp, idx) => (
+                      <div
+                        key={hlp.key}
+                        className="bg-white p-3 rounded-lg border border-indigo-100 flex items-center justify-between text-xs"
+                      >
+                        <div className="min-w-0 pr-2">
+                          <span className="font-mono text-[9px] font-extrabold text-indigo-600 uppercase block">
+                            #{idx + 1} Ajudante
+                          </span>
+                          <span className="font-bold text-slate-800 block truncate">{hlp.name}</span>
+                          <span className="text-[10px] font-mono text-slate-400">
+                            Placas: {hlp.platesList.map(p => p.plate).join(', ')}
+                          </span>
+                        </div>
+                        <div className="text-right shrink-0 font-mono">
+                          <span className="font-bold text-indigo-700 block">{hlp.totalRefugoQty} un</span>
+                          <span className="text-[10px] text-slate-500">{hlp.shareOfTotalPct.toFixed(1)}%</span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
             </div>
           </div>
 
@@ -8678,425 +8660,19 @@ export default function GestorDashboard({
       )}
 
       {gestorTab === 'refugos_dashboard' && (
-        <div className="space-y-8" id="gestor_refugos_dashboard">
-          <div className="bg-slate-900 text-white rounded-2xl p-6 shadow-lg border border-slate-800 flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
-            <div>
-              <span className="text-amber-500 font-mono text-xxs uppercase tracking-widest block font-bold">Logística de Reverso & Qualidade</span>
-              <h2 className="font-sans font-extrabold text-2xl tracking-tight mt-1">Dashboard de Refugo & Avarias de Ativos</h2>
-              <p className="text-slate-400 text-xs mt-1">Análise consolidada de garrafas bicadas, quebradas, sujidade e integridade dos ativos de giro por motorista.</p>
-            </div>
-            
-            <div className="flex flex-wrap items-center gap-4 shrink-0 w-full md:w-auto">
-              {(() => {
-                let totalVolumeHandled = 0;
-                let totalBlitzBoxesChecked = 0;
-                let totalBlitzAvariasFound = 0;
-
-                audits.forEach(audit => {
-                  audit.items.forEach(i => {
-                    totalVolumeHandled += (i.rePhysicalQty !== undefined ? i.rePhysicalQty : i.physicalQty) || 0;
-                  });
-                  audit.assets.forEach(a => {
-                    totalVolumeHandled += (a.rePhysicalQty !== undefined ? a.rePhysicalQty : a.physicalQty) || 0;
-                  });
-                  totalBlitzBoxesChecked += audit.blitzBoxesChecked || 0;
-                  totalBlitzAvariasFound += audit.blitzAvariasFound || 0;
-                });
-
-                const totalRefugosCombined = totalRefugosOverallQty + totalBlitzAvariasFound;
-                // Since a box/garrafeira has 24 bottles, we convert boxes checked to units for accurate ratio if appropriate,
-                // or keep them as direct units. Let's add them as units (1 box = 24 units of A.G. checked)
-                const blitzVolumeUnits = totalBlitzBoxesChecked * 24;
-                const totalVolumeCombined = totalVolumeHandled + blitzVolumeUnits;
-                const refugoIndexCombined = totalVolumeCombined > 0 ? (totalRefugosCombined / totalVolumeCombined) * 100 : 0;
-
-                return (
-                  <>
-                    <div className="bg-slate-800 p-4 rounded-xl border border-slate-700 text-center flex-1 md:flex-initial min-w-[150px]">
-                      <span className="text-[10px] text-slate-400 font-mono uppercase block">Total de Refugos</span>
-                      <span className="text-2xl font-sans font-bold text-red-500 block mt-1">
-                        {totalRefugosCombined} <span className="text-xs text-slate-400 font-normal">un</span>
-                      </span>
-                      <span className="text-[8px] text-slate-500 block uppercase mt-0.5">
-                        Rotina: {totalRefugosOverallQty} | Blitz: {totalBlitzAvariasFound}
-                      </span>
-                    </div>
-
-                    <div className="bg-slate-800 p-4 rounded-xl border border-indigo-500/25 text-center flex-1 md:flex-initial min-w-[180px]">
-                      <span className="text-[10px] text-indigo-400 font-mono uppercase block font-bold tracking-wider">Blitz de Refugo</span>
-                      <span className="text-2xl font-sans font-bold text-indigo-400 block mt-1">
-                        {accumulatedBlitzCount} <span className="text-xs text-slate-400 font-normal">realizadas</span>
-                      </span>
-                      <div className="text-[8px] text-slate-400 block uppercase mt-1 space-y-0.5 leading-tight">
-                        <div>Vistoriadas: <strong className="text-indigo-300 font-mono">{accumulatedBlitzBoxesChecked} cx</strong></div>
-                        <div>Avarias: <strong className="text-red-400 font-mono">{accumulatedBlitzAvariasFound} un</strong></div>
-                      </div>
-                    </div>
-
-                    <div className="bg-slate-800 p-4 rounded-xl border border-amber-500/20 text-center flex-1 md:flex-initial min-w-[200px] relative overflow-hidden">
-                      <span className="text-[10px] text-amber-400 font-mono uppercase block font-bold tracking-wider">Índice de Refugo</span>
-                      <span className="text-3xl font-sans font-bold text-amber-500 block mt-1">
-                        {refugoIndexCombined.toFixed(3)}%
-                      </span>
-                      <div className="text-[8px] text-slate-400 block uppercase mt-1 space-y-0.5 leading-tight">
-                        <div>A.G. Rotina: {totalVolumeHandled} un</div>
-                        <div>A.G. Blitz: {blitzVolumeUnits} un ({totalBlitzBoxesChecked} cx)</div>
-                        <div className="font-semibold text-slate-300 border-t border-slate-700 pt-0.5 mt-0.5">Total Auditado: {totalVolumeCombined} un</div>
-                      </div>
-                    </div>
-                  </>
-                );
-              })()}
-            </div>
-          </div>
-
-          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-6">
-            
-            {/* ÁRVORE DE MOTIVOS */}
-            <div className="bg-white rounded-xl border border-slate-200 shadow-xs p-6 space-y-5">
-              <div className="border-b border-slate-100 pb-3 flex items-center justify-between">
-                <div>
-                  <h3 className="font-sans font-bold text-slate-900 text-sm uppercase">Árvore de Motivos de Avaria</h3>
-                  <p className="text-xxs text-slate-400 mt-0.5">Distribuição das avarias classificadas pelos conferentes físicos.</p>
-                </div>
-                <span className="text-[10px] bg-red-50 text-red-700 font-mono px-2 py-0.5 rounded-full font-bold">Qualidade</span>
-              </div>
-
-              <div className="space-y-4">
-                {rankedRefugoMotives.map((item, idx) => {
-                  let barColor = 'bg-red-500';
-                  if (item.motive.includes('BICADA')) barColor = 'bg-amber-500';
-                  else if (item.motive.includes('SUJIDADE')) barColor = 'bg-blue-500';
-                  else if (item.motive.includes('SEGUNDA')) barColor = 'bg-purple-500';
-
-                  return (
-                    <div key={item.motive} className="space-y-1.5">
-                      <div className="flex justify-between items-center text-xs">
-                        <div className="flex items-center space-x-2">
-                          <span className="text-slate-400 font-mono text-xxs">#{idx + 1}</span>
-                          <span className="font-bold text-slate-800 uppercase tracking-tight text-xxs truncate max-w-[150px]">{item.motive}</span>
-                        </div>
-                        <div className="font-mono text-[11px] text-slate-500">
-                          <strong className="text-slate-900">{item.qty} un</strong> ({item.percentage.toFixed(1)}%)
-                        </div>
-                      </div>
-                      <div className="h-2 w-full bg-slate-100 rounded-full overflow-hidden">
-                        <div 
-                          className={`h-full ${barColor} rounded-full transition-all duration-500`}
-                          style={{ width: `${item.percentage || 1}%` }}
-                        />
-                      </div>
-                    </div>
-                  );
-                })}
-                {rankedRefugoMotives.length === 0 && (
-                  <div className="text-center py-12 text-xxs text-slate-400 italic">
-                    Nenhum motivo registrado até o momento.
-                  </div>
-                )}
-              </div>
-            </div>
-
-            {/* RANKING POR MOTORISTA / PRESTADOR DE CONTA */}
-            <div className="bg-white rounded-xl border border-slate-200 shadow-xs p-6 space-y-5">
-              <div className="border-b border-slate-100 pb-3 flex items-center justify-between">
-                <div>
-                  <h3 className="font-sans font-bold text-slate-900 text-sm uppercase">Ranking por Condutor (Prestador de Conta)</h3>
-                  <p className="text-xxs text-slate-400 mt-0.5">Quais condutores possuem maior recorrência de ativos danificados.</p>
-                </div>
-                <span className="text-[10px] bg-amber-50 text-amber-700 font-mono px-2 py-0.5 rounded-full font-bold">Filtro Motorista</span>
-              </div>
-
-              <div className="space-y-4 max-h-[380px] overflow-y-auto pr-1">
-                {rankedRefugoDrivers.map((drv, idx) => {
-                  const percentOfTotal = totalRefugosOverallQty > 0 ? (drv.totalRefugoQty / totalRefugosOverallQty) * 100 : 0;
-                  
-                  // Get the top reason for this driver
-                  const topReason = Object.entries(drv.reasons)
-                    .sort((a, b) => b[1] - a[1])[0];
-
-                  return (
-                    <div key={drv.driverId} className="p-3 border border-slate-100 rounded-lg hover:bg-slate-50 transition flex items-start justify-between gap-3">
-                      <div className="space-y-1">
-                        <div className="flex items-center space-x-2">
-                          <span className="bg-slate-100 text-slate-700 font-bold text-xxs px-2 py-0.5 rounded-md font-mono">#{idx + 1}</span>
-                          <span className="font-sans font-bold text-slate-900 text-xs">{drv.name}</span>
-                        </div>
-                        <span className="block text-[10px] text-slate-500">
-                          Matrícula: <strong className="font-mono">{drv.driverId}</strong> • Viagens com refugo: <strong className="text-slate-700">{drv.totalTripsWithRefugo}</strong>
-                        </span>
-                        {topReason && topReason[1] > 0 && (
-                          <div className="text-[9px] bg-red-50 text-red-700 px-2 py-0.5 rounded inline-block font-sans uppercase">
-                            Principal ofensa: <strong>{topReason[0]} ({topReason[1]} un)</strong>
-                          </div>
-                        )}
-                      </div>
-
-                      <div className="text-right">
-                        <span className="text-[10px] text-slate-400 block font-mono">Refugado</span>
-                        <strong className="text-slate-900 font-mono text-sm block">{drv.totalRefugoQty} un</strong>
-                        <span className="text-xxs font-bold text-red-500 font-mono block">({percentOfTotal.toFixed(1)}%)</span>
-                      </div>
-                    </div>
-                  );
-                })}
-                {rankedRefugoDrivers.length === 0 && (
-                  <div className="text-center py-12 text-xxs text-slate-400 italic">
-                    Nenhum registro de avaria atribuído a motoristas até o momento.
-                  </div>
-                )}
-              </div>
-            </div>
-
-            {/* RANKING POR ATIVO DE GIRO */}
-            <div className="bg-white rounded-xl border border-slate-200 shadow-xs p-6 space-y-5">
-              <div className="border-b border-slate-100 pb-3 flex items-center justify-between">
-                <div>
-                  <h3 className="font-sans font-bold text-slate-900 text-sm uppercase">Ranking por Ativo de Giro</h3>
-                  <p className="text-xxs text-slate-400 mt-0.5">Ativos de giro com maior perda e descarte por avaria.</p>
-                </div>
-                <span className="text-[10px] bg-indigo-50 text-indigo-700 font-mono px-2 py-0.5 rounded-full font-bold">Filtro Ativo</span>
-              </div>
-
-              <div className="space-y-4 max-h-[380px] overflow-y-auto pr-1">
-                {rankedRefugoAssets.map((asset, idx) => {
-                  // Get the top motive for this asset
-                  const topMotive = Object.entries(asset.reasons)
-                    .sort((a, b) => b[1] - a[1])[0];
-
-                  return (
-                    <div key={asset.assetId} className="p-3 border border-slate-100 rounded-lg hover:bg-slate-50 transition flex items-start justify-between gap-3">
-                      <div className="space-y-1">
-                        <div className="flex items-center space-x-2">
-                          <span className="bg-slate-100 text-slate-700 font-bold text-xxs px-2 py-0.5 rounded-md font-mono">#{idx + 1}</span>
-                          <span className="font-sans font-bold text-slate-900 text-xs">{asset.assetName}</span>
-                        </div>
-                        <span className="block text-[10px] text-slate-500">
-                          Código: <strong className="font-mono">{asset.assetId}</strong>
-                        </span>
-                        {topMotive && topMotive[1] > 0 && (
-                          <div className="text-[9px] bg-indigo-50 text-indigo-700 px-2 py-0.5 rounded inline-block font-sans uppercase">
-                            Ofensa principal: <strong>{topMotive[0]} ({topMotive[1]} un)</strong>
-                          </div>
-                        )}
-                      </div>
-
-                      <div className="text-right">
-                        <span className="text-[10px] text-slate-400 block font-mono">Total</span>
-                        <strong className="text-slate-900 font-mono text-sm block">{asset.totalQty} un</strong>
-                        <span className="text-xxs font-bold text-indigo-650 font-mono block">({asset.percentage.toFixed(1)}%)</span>
-                      </div>
-                    </div>
-                  );
-                })}
-                {rankedRefugoAssets.length === 0 && (
-                  <div className="text-center py-12 text-xxs text-slate-400 italic">
-                    Nenhum registro de avaria por ativo de giro até o momento.
-                  </div>
-                )}
-              </div>
-            </div>
-
-          </div>
-
-          {/* RANKING DE BLITZ DE REFUGO POR PLACA */}
-          <div className="bg-white rounded-xl border border-slate-200 shadow-xs p-6 space-y-5">
-            <div className="border-b border-slate-100 pb-3 flex items-center justify-between">
-              <div>
-                <h3 className="font-sans font-bold text-slate-900 text-sm uppercase">Ranking de Blitz de Refugo por Placa</h3>
-                <p className="text-xxs text-slate-400 mt-0.5">Veículos vistoriados via amostragem de Blitz de Refugo e o volume de avarias detectado.</p>
-              </div>
-              <span className="text-[10px] bg-indigo-50 text-indigo-700 font-mono px-2 py-0.5 rounded-full font-bold">Gestão Preventiva</span>
-            </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
-              {rankedBlitzPlates.map((item, idx) => {
-                const ratio = item.boxesChecked > 0 ? (item.avariasFound / item.boxesChecked).toFixed(2) : '0.00';
-                return (
-                  <div key={item.plate} className="p-4 border border-slate-100 rounded-xl bg-slate-50/50 hover:bg-slate-50 transition flex flex-col justify-between space-y-3">
-                    <div className="flex justify-between items-start">
-                      <div className="space-y-1">
-                        <span className="text-[9px] font-mono text-slate-400 font-bold block uppercase">Posição #{idx + 1}</span>
-                        <div className="flex items-center space-x-1.5">
-                          <span className="bg-indigo-600 text-white font-mono text-[10px] font-extrabold px-2 py-0.5 rounded">
-                            {item.plate}
-                          </span>
-                        </div>
-                      </div>
-                      <div className="bg-indigo-50 text-indigo-700 px-2 py-1 rounded-lg text-center">
-                        <span className="text-[11px] font-bold font-mono block">{item.blitzCount}</span>
-                        <span className="text-[8px] uppercase font-bold text-indigo-500 block">Blitzes</span>
-                      </div>
-                    </div>
-
-                    <div className="border-t border-slate-100 pt-2 grid grid-cols-2 gap-2 text-xxs">
-                      <div>
-                        <span className="text-slate-400 block uppercase font-medium">Inspecionado</span>
-                        <strong className="text-slate-800 font-mono">{item.boxesChecked} cx</strong>
-                      </div>
-                      <div>
-                        <span className="text-slate-400 block uppercase font-medium">Avarias</span>
-                        <strong className="text-red-500 font-mono">{item.avariasFound} un</strong>
-                      </div>
-                    </div>
-
-                    <div className="bg-indigo-50/50 p-2 rounded-lg text-center text-[9px] text-indigo-700 font-medium">
-                      Média: <strong className="font-mono">{ratio} avarias</strong> / cx
-                    </div>
-                  </div>
-                );
-              })}
-              {rankedBlitzPlates.length === 0 && (
-                <div className="col-span-full text-center py-8 text-xxs text-slate-400 italic">
-                  Nenhuma Blitz de Refugo registrada no histórico até o momento.
-                </div>
-              )}
-            </div>
-          </div>
-
-          {/* HISTÓRICO VISUAL DE COMPROVAÇÕES */}
-          <div className="bg-white rounded-xl border border-slate-200 shadow-xs p-6 space-y-5">
-            <div className="border-b border-slate-100 pb-3 flex items-center justify-between">
-              <div>
-                <h3 className="font-sans font-bold text-slate-900 text-sm uppercase">Registros de Refugos e Avarias Baixados</h3>
-                <p className="text-xxs text-slate-400 mt-0.5">Visualização consolidada de cada mapa com perdas e avariados e registros de fotos do refugo realizadas pelo conferente.</p>
-              </div>
-              <span className="text-[10px] text-red-600 bg-red-50 border border-red-200 px-2.5 py-0.5 rounded-full font-bold font-mono">Controle de Reverso</span>
-            </div>
-
-            {(() => {
-              const auditsWithRefugos = audits.filter(audit => audit.refugos && audit.refugos.length > 0);
-
-              if (auditsWithRefugos.length === 0) {
-                return (
-                  <div className="text-center py-12 text-xxs text-slate-400 italic border border-dashed border-slate-200 rounded-xl">
-                    Nenhum registro de mapa finalizado com refugos e avarias de ativos gravados no histórico.
-                  </div>
-                );
-              }
-
-              return (
-                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-                  {auditsWithRefugos.map(audit => {
-                    const totalQty = audit.refugos ? audit.refugos.reduce((sum, r) => sum + r.qty, 0) : 0;
-                    const drvName = drivers.find(d => d.id === audit.driverId)?.name || audit.driverId || 'Não Informado';
-                    const helperName = audit.helperId ? (drivers.find(d => d.id === audit.helperId)?.name || audit.helperId) : 'N/A';
-                    const dateText = formatDate(audit.arrivalDate);
-                    const durationText = getAuditDuration(audit.startTime, audit.endTime);
-
-                    return (
-                      <div 
-                        key={audit.id} 
-                        className="p-5 rounded-2xl border border-slate-200 bg-slate-50/40 hover:bg-white hover:border-red-400 hover:shadow-md transition-all flex flex-col justify-between space-y-4"
-                      >
-                        {/* Header Section styled like Registros Baixados */}
-                        <div className="flex justify-between items-start border-b border-slate-100 pb-3">
-                          <div className="flex items-center space-x-2.5">
-                            <div className="p-2 bg-red-50 text-red-700 rounded-xl">
-                              <FileSpreadsheet className="h-4.5 w-4.5" />
-                            </div>
-                            <div>
-                              <div className="flex items-center space-x-1.5">
-                                <span className="font-sans font-extrabold text-slate-900 block text-sm sm:text-base">{audit.routeMap}</span>
-                                {audit.isEstimated && (
-                                  <span className="text-[8px] bg-amber-100 text-amber-900 border border-amber-300 font-extrabold px-1.5 py-0.5 rounded uppercase font-mono">
-                                    ESTIMADO
-                                  </span>
-                                )}
-                              </div>
-                              <span className="font-mono text-xxs text-slate-400 font-bold">Placa: {audit.plate}</span>
-                            </div>
-                          </div>
-                          <span className="text-[9px] font-extrabold bg-red-100 text-red-800 px-2 py-0.5 rounded-full uppercase font-mono">
-                            {totalQty} un refugo
-                          </span>
-                        </div>
-
-                        {/* Info list exactly mimicking Registros Baixados */}
-                        <div className="text-xxs text-slate-600 space-y-2">
-                          <div className="flex justify-between items-center bg-white p-2 rounded-lg border border-slate-100">
-                            <span className="text-slate-400 font-sans uppercase font-bold tracking-wider text-[8px]">Motorista:</span>
-                            <span className="font-sans font-bold text-slate-800 text-right truncate max-w-[150px]">{drvName}</span>
-                          </div>
-                          <div className="flex justify-between items-center bg-white p-2 rounded-lg border border-slate-100">
-                            <span className="text-slate-400 font-sans uppercase font-bold tracking-wider text-[8px]">Ajudante:</span>
-                            <span className="font-sans font-bold text-slate-800 text-right truncate max-w-[150px]">{helperName}</span>
-                          </div>
-                          <div className="flex justify-between items-center bg-white p-2 rounded-lg border border-slate-100">
-                            <span className="text-slate-400 font-sans uppercase font-bold tracking-wider text-[8px]">Data Chegada:</span>
-                            <span className="font-mono font-bold text-slate-800 text-right">{dateText}</span>
-                          </div>
-                          <div className="flex justify-between items-center bg-white p-2 rounded-lg border border-slate-100">
-                            <span className="text-slate-400 font-sans uppercase font-bold tracking-wider text-[8px]">Tempo Auditoria:</span>
-                            <span className="font-mono font-bold text-slate-800 text-right">{durationText}</span>
-                          </div>
-                        </div>
-
-                        {/* List of refugo items */}
-                        <div className="space-y-1.5 pt-1">
-                          <span className="text-[9px] font-extrabold text-slate-400 uppercase tracking-wider block">Itens Danificados</span>
-                          <div className="space-y-1 max-h-36 overflow-y-auto pr-1">
-                            {audit.refugos?.map((ref, rIdx) => (
-                              <div key={ref.id || rIdx} className="flex justify-between items-center text-xxs p-1.5 bg-slate-100/60 rounded-lg border border-slate-100/80">
-                                <div className="space-y-0.5 truncate max-w-[180px]">
-                                  <span className="font-sans font-bold text-slate-700 uppercase block truncate">{ref.assetName}</span>
-                                  <span className="text-[8px] text-red-600 font-extrabold uppercase bg-red-50 px-1 py-0.5 rounded border border-red-100 inline-block">
-                                    {ref.reason}
-                                  </span>
-                                </div>
-                                <span className="font-mono font-extrabold text-slate-900 bg-white border border-slate-200 px-1.5 py-0.5 rounded text-xxs">
-                                  {ref.qty} un
-                                </span>
-                              </div>
-                            ))}
-                          </div>
-                        </div>
-
-                        {/* Only Refugo Photos taken by Conferente */}
-                        <div className="space-y-2 pt-2.5 border-t border-slate-100/60">
-                          <span className="text-[9px] font-extrabold text-slate-400 uppercase tracking-wider block">Evidências Fotográficas do Refugo (Conferência)</span>
-                          <div className="grid grid-cols-3 gap-2">
-                            {audit.refugos?.map((ref, rIdx) => {
-                              if (!ref.photoUrl) return null;
-                              return (
-                                <div 
-                                  key={ref.id || rIdx}
-                                  onClick={() => {
-                                    setSelectedPhotoForPreview({
-                                      photoUrl: ref.photoUrl || '',
-                                      title: ref.assetName,
-                                      subtitle: `${ref.reason} - ${ref.qty} unidades`,
-                                      category: `Mapa: ${audit.routeMap} • Condutor: ${drvName}`
-                                    });
-                                    setSelectedPhotoScale(1);
-                                  }}
-                                  className="group relative h-16 bg-slate-950 rounded-lg overflow-hidden border border-slate-200 cursor-pointer hover:border-red-400 hover:scale-[1.03] transition-all"
-                                >
-                                  <img src={ref.photoUrl} alt="Avaria" className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-110" referrerPolicy="no-referrer" />
-                                  <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
-                                    <ZoomIn className="h-4 w-4 text-white" />
-                                  </div>
-                                  <div className="absolute bottom-0 inset-x-0 bg-slate-900/85 text-[7px] text-white font-sans text-center py-0.5 uppercase truncate px-1">
-                                    {ref.reason}
-                                  </div>
-                                </div>
-                              );
-                            })}
-                            {audit.refugos?.filter(ref => ref.photoUrl).length === 0 && (
-                              <span className="col-span-3 text-[9px] text-slate-400 italic block py-2 text-center bg-slate-100/50 rounded-lg border border-dashed border-slate-200">
-                                Nenhuma foto anexada pelo conferente.
-                              </span>
-                            )}
-                          </div>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              );
-            })()}
-          </div>
-        </div>
+        <RefugosAvariasDashboard
+          audits={audits}
+          drivers={drivers}
+          importedRoutes={importedRoutes}
+          blitzEntries={blitzEntries}
+          returnForecasts={returnForecasts}
+          activeSubTab={refugosSubTab}
+          onSubTabChange={setRefugosSubTab}
+          onSelectPhoto={(photo) => {
+            setSelectedPhotoForPreview(photo);
+            setSelectedPhotoScale(1);
+          }}
+        />
       )}
 
       {gestorTab === 'audit_logs' && (
