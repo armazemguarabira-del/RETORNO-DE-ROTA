@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { User, Driver, Vehicle, Product, ActiveAsset, AuditSession, UserRole, ImportedRoute, Vale, CarregamentoProcess, Empilhador, BlitzRefugoEntry, ReturnForecast, isExemptAsset, getAssetUnitCost } from '../types';
+import { User, Driver, Vehicle, Product, ActiveAsset, AuditSession, UserRole, ImportedRoute, Vale, CarregamentoProcess, Empilhador, BlitzRefugoEntry, ReturnForecast, isExemptAsset, getAssetUnitCost, normalizeMapCode } from '../types';
 import { BarChart3, Users, Truck, ShoppingBag, Plus, Trash2, Shield, Clock, Landmark, Percent, CheckCircle2, AlertTriangle, RefreshCw, Eye, Search, Landmark as BankIcon, HardDrive, Camera, FileSpreadsheet, Sparkles, Check, FileCheck, CircleAlert, Edit, FileText, ZoomIn, ZoomOut, ArrowRight, UploadCloud, XCircle, Folder, Copy, SlidersHorizontal, TrendingUp, Box, Layers, Calendar, Database, Cloud, PlusCircle, X, BookOpen, FileCode, Download, ChevronRight, Award, Trophy, Timer, ChevronDown, ChevronUp } from 'lucide-react';
 import { ImageDB, PhotoRecord } from '../imageDb';
 import { DEFAULT_USERS, DEFAULT_PRODUCTS, DEFAULT_DRIVERS, DEFAULT_VEHICLES, deduplicateUsersComprehensive, normalizePersonName, normalizeUserLogin } from '../data';
@@ -10,7 +10,7 @@ import { triggerGlobalDatabaseSwitch } from '../utils/databaseScheduler';
 import ExportDataView from './ExportDataView';
 import EfdHistogramaDashboard from './EfdHistogramaDashboard';
 import RefugosAvariasDashboard, { RefugosSubTab } from './RefugosAvariasDashboard';
-import { computeRefugoAnalytics } from '../utils/refugoAnalytics';
+import { computeRefugoAnalytics, normalizePersonKey, GlobalPersonRefugoItem, isOfficiallyRegisteredDriver } from '../utils/refugoAnalytics';
 import { EFD_REAL_RECORDS_160 } from '../efdRecords160';
 // @ts-ignore
 import mammoth from 'mammoth';
@@ -1638,8 +1638,26 @@ export default function GestorDashboard({
 
   const driverStatsMap: Record<string, DriverStats> = {};
 
-  // Initialize all known drivers/helpers to avoid blank states
+  const registeredDriversList = drivers.filter(isOfficiallyRegisteredDriver);
+  const rawDriverMap = new Map<string, Driver>();
   drivers.forEach(d => {
+    if (d && d.id) rawDriverMap.set(d.id.trim().toUpperCase(), d);
+  });
+
+  const cleanCollabId = (id: string) => (id || '').trim().toUpperCase().replace(/^G/, '').replace(/^0+/, '');
+  const regDriverById = new Map<string, Driver>();
+  const regDriverByCleanId = new Map<string, Driver>();
+  const regDriverByName = new Map<string, Driver>();
+
+  // Initialize only officially registered drivers/helpers + unified DIARISTA bucket
+  registeredDriversList.forEach(d => {
+    const idUp = (d.id || '').trim().toUpperCase();
+    const idClean = cleanCollabId(d.id || '');
+    const nameNorm = normalizePersonKey(d.name || '');
+    if (idUp) regDriverById.set(idUp, d);
+    if (idClean) regDriverByCleanId.set(idClean, d);
+    if (nameNorm) regDriverByName.set(nameNorm, d);
+
     driverStatsMap[d.id] = {
       id: d.id,
       name: d.name,
@@ -1652,6 +1670,44 @@ export default function GestorDashboard({
       totalHectos: 0
     };
   });
+
+  const routeMapLookup = new Map<string, ImportedRoute>();
+  (importedRoutes || []).forEach(r => {
+    if (!r || !r.routeMap) return;
+    const up = r.routeMap.trim().toUpperCase();
+    const norm = normalizeMapCode(r.routeMap).toUpperCase();
+    if (up && !routeMapLookup.has(up)) routeMapLookup.set(up, r);
+    if (norm && !routeMapLookup.has(norm)) routeMapLookup.set(norm, r);
+  });
+
+  const forecastMapLookup = new Map<string, ReturnForecast>();
+  const forecastPlateLookup = new Map<string, ReturnForecast>();
+  (returnForecasts || []).forEach(f => {
+    if (!f) return;
+    if (f.routeMap) {
+      forecastMapLookup.set(f.routeMap.trim().toUpperCase(), f);
+      forecastMapLookup.set(normalizeMapCode(f.routeMap).toUpperCase(), f);
+    }
+    if (f.plate) {
+      forecastPlateLookup.set(f.plate.trim().toUpperCase(), f);
+    }
+  });
+
+  const matchRegisteredCollab = (rawId?: string, rawName?: string): Driver | undefined => {
+    const idUp = (rawId || '').trim().toUpperCase();
+    const isPlaceholder = !idUp || idUp.startsWith('TEMP_') || ['TEMPORARIO', 'SOLICITAR_CADASTRO', 'DESCONHECIDO', 'N/A', 'DIARISTA', 'SEM_MATRICULA'].includes(idUp);
+    if (!isPlaceholder) {
+      const exact = regDriverById.get(idUp);
+      if (exact) return exact;
+      const clean = cleanCollabId(idUp);
+      if (clean && regDriverByCleanId.has(clean)) return regDriverByCleanId.get(clean);
+    }
+    const nameNorm = rawName ? normalizePersonKey(rawName) : '';
+    if (nameNorm && !['MOTORISTA NAO INFORMADO', 'NAO INFORMADO', 'SEM AJUDANTE', 'N/A', 'TEMPORARIO', 'DIARISTA'].includes(nameNorm)) {
+      return regDriverByName.get(nameNorm);
+    }
+    return undefined;
+  };
 
   audits.forEach(audit => {
     if (audit.status !== 'finalizado_ok' && audit.status !== 'finalizado_divergente') return;
@@ -1698,12 +1754,12 @@ export default function GestorDashboard({
       }
     });
 
-    const addAuditToDriver = (dId: string) => {
+    const addAuditToDriver = (dId: string, customName?: string) => {
       if (!driverStatsMap[dId]) {
-        const found = drivers.find(d => d.id === dId);
+        const found = registeredDriversList.find(d => d.id === dId);
         driverStatsMap[dId] = {
           id: dId,
-          name: found ? found.name : dId,
+          name: customName || (found ? found.name : dId),
           role: found ? found.role : 'MOTORISTA',
           totalTrips: 0,
           divergentTrips: 0,
@@ -1725,8 +1781,30 @@ export default function GestorDashboard({
       }
     };
 
-    if (audit.driverId) addAuditToDriver(audit.driverId);
-    if (audit.helperId) addAuditToDriver(audit.helperId);
+    const routeUp = (audit.routeMap || '').trim().toUpperCase();
+    const matchedRoute = routeMapLookup.get(routeUp) || routeMapLookup.get(normalizeMapCode(audit.routeMap || '').toUpperCase());
+    const plateUp = (audit.plate || matchedRoute?.plate || '').trim().toUpperCase();
+    const matchedForecast = forecastMapLookup.get(routeUp) || forecastMapLookup.get(normalizeMapCode(audit.routeMap || '').toUpperCase()) || (plateUp ? forecastPlateLookup.get(plateUp) : undefined);
+
+    const rawDrvObj = audit.driverId ? rawDriverMap.get(audit.driverId.trim().toUpperCase()) : undefined;
+    const drvNameCandidate = (rawDrvObj && !isOfficiallyRegisteredDriver(rawDrvObj) ? rawDrvObj.name : '') || audit.tempDriverName || matchedRoute?.driverName;
+    const regDriver = matchRegisteredCollab(audit.driverId || matchedRoute?.driverId, drvNameCandidate);
+
+    if (regDriver && regDriver.role === 'MOTORISTA') {
+      addAuditToDriver(regDriver.id);
+    } else if (audit.driverId || matchedRoute?.driverId || drvNameCandidate) {
+      // Unregistered drivers consolidate into a single DIARISTA index
+      addAuditToDriver('DIARISTA', 'DIARISTA');
+    }
+
+    const rawHlpObj = audit.helperId ? rawDriverMap.get(audit.helperId.trim().toUpperCase()) : undefined;
+    const hlpNameCandidate = (rawHlpObj && !isOfficiallyRegisteredDriver(rawHlpObj) ? rawHlpObj.name : '') || audit.tempHelperName || matchedRoute?.helperName || matchedForecast?.helperName;
+    const regHelper = matchRegisteredCollab(audit.helperId || matchedRoute?.helperId, hlpNameCandidate)
+      || (regDriver && regDriver.role === 'AJUDANTE' ? regDriver : undefined);
+
+    if (regHelper && (!regDriver || regHelper.id !== regDriver.id || regHelper.role === 'AJUDANTE')) {
+      addAuditToDriver(regHelper.id);
+    }
   });
 
   const rankedDrivers = Object.values(driverStatsMap)
@@ -1960,6 +2038,41 @@ export default function GestorDashboard({
       }),
     [audits, drivers, importedRoutes, blitzEntries, returnForecasts]
   );
+
+  const getPersonRefugoStats = useMemo(() => {
+    const byKey = new Map<string, GlobalPersonRefugoItem>();
+    const register = (list: GlobalPersonRefugoItem[]) => {
+      list.forEach(p => {
+        if (p.key) byKey.set(`${p.role}:${p.key}`, p);
+        if (p.id && p.id !== 'N/A' && p.id !== 'N/I') {
+          byKey.set(`${p.role}:ID:${p.id.toUpperCase()}`, p);
+        }
+        const norm = normalizePersonKey(p.name);
+        if (norm) {
+          byKey.set(`${p.role}:NAME:${norm}`, p);
+        }
+      });
+    };
+    register(refugoSummary.driverRanking);
+    register(refugoSummary.helperRanking);
+
+    return (id?: string, name?: string, role?: 'MOTORISTA' | 'AJUDANTE'): GlobalPersonRefugoItem | undefined => {
+      const rolesToTry: Array<'MOTORISTA' | 'AJUDANTE'> = role ? [role] : ['MOTORISTA', 'AJUDANTE'];
+      const cleanId = (id || '').trim().toUpperCase();
+      const normName = name ? normalizePersonKey(name) : '';
+      for (const r of rolesToTry) {
+        if (cleanId && cleanId !== 'N/A' && cleanId !== 'N/I') {
+          const hit = byKey.get(`${r}:ID:${cleanId}`);
+          if (hit) return hit;
+        }
+        if (normName) {
+          const hit = byKey.get(`${r}:NAME:${normName}`);
+          if (hit) return hit;
+        }
+      }
+      return undefined;
+    };
+  }, [refugoSummary]);
 
   const formatDate = (dateStr?: string) => {
     if (!dateStr) return 'Não informada';
@@ -3201,8 +3314,8 @@ export default function GestorDashboard({
             );
           })()}
           
-          {/* Key Metrics Grid - 6 Cards matching user requests: Mapas Importados, Acuracidade 1ª Conferência, Tempo de Conferência, Tempo Descarregamento, EFD Consolidado, Divergências */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-4">
+          {/* Key Metrics Grid - 7 Cards including Global Refugo Index (pointed + asset shortages) */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             
             {/* KPI 1: Quantidade de Registros = Mapas Importados */}
             <div className="bg-white p-4.5 rounded-xl border border-slate-200 shadow-xs hover:shadow transition">
@@ -3319,6 +3432,36 @@ export default function GestorDashboard({
               </div>
               <div className="text-[10px] text-slate-400 mt-2 font-sans">
                 Valorização dos desvios físicos.
+              </div>
+            </div>
+
+            {/* KPI 7: Índice de Refugo Geral (Apontados + Faltas A.G.) */}
+            <div
+              onClick={() => {
+                setRefugosSubTab('ranking_veiculos');
+                setGestorTab('refugos_dashboard');
+              }}
+              className="bg-red-50/50 p-4.5 rounded-xl border border-red-200 shadow-xs hover:shadow transition cursor-pointer relative overflow-hidden group"
+              id="kpi_refugo_geral"
+            >
+              <div className="flex justify-between items-start">
+                <div>
+                  <span className="text-[10px] font-bold text-red-900 uppercase tracking-wider block font-mono">% Refugo Geral (c/ Faltas A.G.)</span>
+                  <div className="flex items-baseline space-x-1.5 mt-1">
+                    <span className="text-2xl font-sans font-extrabold text-red-700">
+                      {refugoSummary.globalRefugoIndexPct.toFixed(2)}%
+                    </span>
+                    <span className="text-[11px] font-mono font-bold text-red-600">
+                      ({refugoSummary.totalRefugos} un)
+                    </span>
+                  </div>
+                </div>
+                <div className="bg-red-100 p-2 rounded-lg text-red-700 group-hover:scale-110 transition">
+                  <AlertTriangle className="h-4.5 w-4.5" />
+                </div>
+              </div>
+              <div className="text-[10px] text-red-800 font-semibold mt-2 font-mono truncate">
+                Apont: {refugoSummary.pointedRefugos} un • Faltas A.G.: {refugoSummary.assetShortageRefugos} un
               </div>
             </div>
 
@@ -4193,6 +4336,10 @@ export default function GestorDashboard({
                     if (printWindow) {
                       const listHtml = rankedDrivers.map((item, idx) => {
                         const compliance = item.totalTrips > 0 ? ((item.totalTrips - item.divergentTrips) / item.totalTrips) * 100 : 100;
+                        const refStats = getPersonRefugoStats(item.id, item.name, item.role);
+                        const refPctText = refStats
+                          ? (refStats.refugoRatePct !== null ? `${refStats.refugoRatePct.toFixed(2)}% (${refStats.totalRefugoQty} un)` : `${refStats.totalRefugoQty} un`)
+                          : '0.00% (0 un)';
                         return `
                           <tr style="border-bottom: 1px solid #e2e8f0; font-family: monospace; font-size: 12px;">
                             <td style="padding: 8px; font-weight: bold;">${idx + 1}º</td>
@@ -4200,6 +4347,7 @@ export default function GestorDashboard({
                             <td style="padding: 8px; text-align: center;">${item.totalTrips}</td>
                             <td style="padding: 8px; text-align: center; color: #dc2626; font-weight: bold;">${item.divergentTrips}</td>
                             <td style="padding: 8px; text-align: center;">${item.totalMissingQty} un</td>
+                            <td style="padding: 8px; text-align: center; color: #b91c1c; font-weight: bold;">${refPctText}</td>
                             <td style="padding: 8px; text-align: right; font-weight: bold; color: ${item.totalFinancialLoss > 0 ? '#b91c1c' : '#047857'}">
                               ${item.totalFinancialLoss > 0 ? `-R$ ${item.totalFinancialLoss.toFixed(2)}` : 'R$ 0,00'}
                             </td>
@@ -4250,6 +4398,12 @@ export default function GestorDashboard({
                                 </div>
                               </div>
                               <div class="kpi">
+                                <div class="kpi-title">% Refugo Geral (c/ Faltas A.G.)</div>
+                                <div class="kpi-val" style="color: #b91c1c;">
+                                  ${refugoSummary.globalRefugoIndexPct.toFixed(2)}% (${refugoSummary.totalRefugos} un)
+                                </div>
+                              </div>
+                              <div class="kpi">
                                 <div class="kpi-title">Passivo Financeiro Total</div>
                                 <div class="kpi-val" style="color: #dc2626;">
                                   R$ ${(Number(rankedDrivers.reduce((acc, curr) => acc + (Number(curr.totalFinancialLoss) || 0), 0)) || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
@@ -4267,13 +4421,14 @@ export default function GestorDashboard({
                               <thead>
                                 <tr>
                                   <th style="width: 5%">Pos</th>
-                                  <th style="width: 35%">Prestador de Contas</th>
-                                  <th style="text-align: center; width: 10%">Viagens</th>
-                                  <th style="text-align: center; width: 10%">Com Desvio</th>
+                                  <th style="width: 28%">Prestador de Contas</th>
+                                  <th style="text-align: center; width: 8%">Viagens</th>
+                                  <th style="text-align: center; width: 9%">Com Desvio</th>
                                   <th style="text-align: center; width: 10%">Faltas Físicas</th>
+                                  <th style="text-align: center; width: 12%">% Refugo (c/ Faltas A.G.)</th>
                                   <th style="text-align: right; width: 10%">Valor Passivo</th>
-                                  <th style="text-align: center; width: 10%">Desvio HL</th>
-                                  <th style="text-align: right; width: 10%">Atingimento</th>
+                                  <th style="text-align: center; width: 9%">Desvio HL</th>
+                                  <th style="text-align: right; width: 9%">Atingimento</th>
                                 </tr>
                               </thead>
                               <tbody>
@@ -4469,28 +4624,32 @@ export default function GestorDashboard({
                   <table className="min-w-full text-left divide-y divide-slate-150 text-xs font-sans">
                     <thead className="bg-slate-50 font-semibold text-slate-600 border-b border-slate-250">
                       <tr>
-                        <th className="px-4 py-3 text-center" style={{ width: '6%' }}>Rank</th>
+                        <th className="px-4 py-3 text-center" style={{ width: '5%' }}>Rank</th>
                         <th className="px-4 py-3">Colaborador / Função</th>
-                        <th className="px-3 py-3 text-center" style={{ width: '12%' }}>Viagens Totais</th>
+                        <th className="px-3 py-3 text-center" style={{ width: '9%' }}>Viagens Totais</th>
                         
                         {/* Highlight sorted column header dynamically */}
-                        <th className={`px-3 py-3 text-center transition-all ${rankingSortMetric === 'viagens' ? 'bg-indigo-50/70 font-extrabold text-indigo-900' : ''}`} style={{ width: '14%' }}>
+                        <th className={`px-3 py-3 text-center transition-all ${rankingSortMetric === 'viagens' ? 'bg-indigo-50/70 font-extrabold text-indigo-900' : ''}`} style={{ width: '11%' }}>
                           Viagens c/ Desvio
                         </th>
                         
-                        <th className={`px-3 py-3 text-center transition-all ${rankingSortMetric === 'itens' ? 'bg-amber-50/70 font-extrabold text-amber-900' : ''}`} style={{ width: '12%' }}>
+                        <th className={`px-3 py-3 text-center transition-all ${rankingSortMetric === 'itens' ? 'bg-amber-50/70 font-extrabold text-amber-900' : ''}`} style={{ width: '11%' }}>
                           Faltas / Sobras
                         </th>
 
-                        <th className={`px-3 py-3 text-center transition-all ${rankingSortMetric === 'hecto' ? 'bg-sky-50/70 font-extrabold text-sky-900' : ''}`} style={{ width: '12%' }}>
+                        <th className={`px-3 py-3 text-center transition-all ${rankingSortMetric === 'hecto' ? 'bg-sky-50/70 font-extrabold text-sky-900' : ''}`} style={{ width: '10%' }}>
                           Volume (HL)
                         </th>
+
+                        <th className="px-3 py-3 text-center bg-red-50/50 font-extrabold text-red-900" style={{ width: '13%' }}>
+                          % Refugo (c/ Faltas A.G.)
+                        </th>
                         
-                        <th className={`px-4 py-3 text-right transition-all ${rankingSortMetric === 'valor' ? 'bg-red-50/50 font-extrabold text-red-900' : ''}`} style={{ width: '14%' }}>
+                        <th className={`px-4 py-3 text-right transition-all ${rankingSortMetric === 'valor' ? 'bg-red-50/50 font-extrabold text-red-900' : ''}`} style={{ width: '12%' }}>
                           Passivo Gerado
                         </th>
                         
-                        <th className="px-4 py-3 text-center bg-slate-100/50 font-extrabold text-slate-700" style={{ width: '20%' }}>
+                        <th className="px-4 py-3 text-center bg-slate-100/50 font-extrabold text-slate-700" style={{ width: '17%' }}>
                           Atingimento (Qualidade)
                         </th>
                       </tr>
@@ -4501,6 +4660,7 @@ export default function GestorDashboard({
                         const complianceRate = item.totalTrips > 0 ? (perfectTrips / item.totalTrips) * 100 : 100;
                         const divRate = item.totalTrips > 0 ? (item.divergentTrips / item.totalTrips) * 100 : 0;
                         const isHighRisk = complianceRate < 60 && item.divergentTrips > 0;
+                        const refStats = getPersonRefugoStats(item.id, item.name, item.role);
 
                         // Premium Rank Badge Style
                         let rankBadgeClass = "bg-slate-100 text-slate-600 border-slate-200";
@@ -4570,6 +4730,31 @@ export default function GestorDashboard({
                               </div>
                             </td>
 
+                            {/* % Refugo (Apontado + Faltas de Ativos de Giro) */}
+                            <td className="px-3 py-3 text-center font-mono bg-red-50/20">
+                              {refStats && refStats.totalRefugoQty > 0 ? (
+                                <div>
+                                  <span className={`px-1.5 py-0.5 rounded-sm font-bold text-[11px] ${
+                                    (refStats.refugoRatePct || 0) >= 2
+                                      ? 'bg-red-100 text-red-700'
+                                      : (refStats.refugoRatePct || 0) > 0
+                                      ? 'bg-amber-100 text-amber-800'
+                                      : 'bg-slate-100 text-slate-700'
+                                  }`}>
+                                    {refStats.refugoRatePct !== null ? `${refStats.refugoRatePct.toFixed(2)}%` : 'S/ Vol.'}
+                                  </span>
+                                  <div className="text-[9px] text-slate-500 mt-1">
+                                    {refStats.totalRefugoQty} un ({refStats.pointedRefugoQty}ap / {refStats.assetShortageQty}flt)
+                                  </div>
+                                </div>
+                              ) : (
+                                <div className="text-slate-400 text-[11px]">
+                                  <span className="font-semibold">0.00%</span>
+                                  <div className="text-[9px]">0 un</div>
+                                </div>
+                              )}
+                            </td>
+
                             {/* Financial Passive */}
                             <td className={`px-4 py-3 text-right font-mono transition-all ${rankingSortMetric === 'valor' ? 'bg-red-50/20' : ''}`}>
                               {(Number(item.totalFinancialLoss) || 0) > 0 ? (
@@ -4635,12 +4820,12 @@ export default function GestorDashboard({
                   <span>Controle de Refugos, Veículos Críticos & Equipes (Visão Gerencial)</span>
                 </h3>
                 <p className="text-xxs text-slate-400 mt-0.5">
-                  Indicadores consolidados de refugo (Rotina + Blitz + Liga DPO) com ranking de veículos por percentual de avaria e motoristas/ajudantes envolvidos.
+                  Indicadores consolidados de refugo (Rotina + Blitz + Liga DPO + Faltas de Ativos de Giro) com ranking de veículos por percentual de avaria e motoristas/ajudantes envolvidos.
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
                 <span className="text-xs bg-red-100 text-red-800 font-bold px-3 py-1 rounded-md font-mono">
-                  {refugoSummary.totalRefugos} un • {refugoSummary.globalRefugoIndexPct.toFixed(2)}% A.G.
+                  {refugoSummary.totalRefugos} un ({refugoSummary.pointedRefugos} apont. + {refugoSummary.assetShortageRefugos} faltas A.G.) • {refugoSummary.globalRefugoIndexPct.toFixed(2)}% A.G.
                 </span>
                 <button
                   type="button"
@@ -4660,7 +4845,7 @@ export default function GestorDashboard({
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
               {/* Card 1: Motivos de Refugo */}
               <div className="lg:col-span-4 bg-slate-50/50 p-5 rounded-xl border border-slate-100 space-y-4">
-                <h4 className="font-sans font-bold text-xs text-slate-800 uppercase tracking-wider">Avarias por Motivo</h4>
+                <h4 className="font-sans font-bold text-xs text-slate-800 uppercase tracking-wider">Avarias & Faltas A.G. por Motivo</h4>
                 {refugoSummary.motiveRanking.length === 0 ? (
                   <div className="text-center py-10 text-slate-400 text-xs italic">
                     Nenhum refugo ou avaria registrado.
@@ -4729,7 +4914,9 @@ export default function GestorDashboard({
                             <span className="font-extrabold text-red-600 block">
                               {veh.refugoRatePct !== null ? `${veh.refugoRatePct.toFixed(2)}%` : `${veh.shareOfTotalPct.toFixed(1)}% part.`}
                             </span>
-                            <span className="text-[10px] text-slate-500">{veh.totalRefugoQty} un</span>
+                            <span className="text-[10px] text-slate-500">
+                              {veh.totalRefugoQty} un (Ap:{veh.pointedRefugoQty} • Flt:{veh.assetShortageQty})
+                            </span>
                           </div>
                         </div>
                         <div className="text-[10px] text-slate-500 truncate">
@@ -4766,13 +4953,17 @@ export default function GestorDashboard({
                             #{idx + 1} Motorista
                           </span>
                           <span className="font-bold text-slate-800 block truncate">{drv.name}</span>
-                          <span className="text-[10px] font-mono text-slate-400">
+                          <span className="text-[10px] font-mono text-slate-400 block truncate">
                             Placas: {drv.platesList.map(p => p.plate).join(', ')}
                           </span>
                         </div>
                         <div className="text-right shrink-0 font-mono">
-                          <span className="font-bold text-red-600 block">{drv.totalRefugoQty} un</span>
-                          <span className="text-[10px] text-slate-500">{drv.shareOfTotalPct.toFixed(1)}%</span>
+                          <span className="font-extrabold text-red-600 block">
+                            {drv.refugoRatePct !== null ? `${drv.refugoRatePct.toFixed(2)}% A.G.` : `${drv.shareOfTotalPct.toFixed(1)}% part.`}
+                          </span>
+                          <span className="text-[10px] text-slate-500 block">
+                            {drv.totalRefugoQty} un ({drv.pointedRefugoQty}ap • {drv.assetShortageQty}flt)
+                          </span>
                         </div>
                       </div>
                     ))}
@@ -4787,13 +4978,17 @@ export default function GestorDashboard({
                             #{idx + 1} Ajudante
                           </span>
                           <span className="font-bold text-slate-800 block truncate">{hlp.name}</span>
-                          <span className="text-[10px] font-mono text-slate-400">
+                          <span className="text-[10px] font-mono text-slate-400 block truncate">
                             Placas: {hlp.platesList.map(p => p.plate).join(', ')}
                           </span>
                         </div>
                         <div className="text-right shrink-0 font-mono">
-                          <span className="font-bold text-indigo-700 block">{hlp.totalRefugoQty} un</span>
-                          <span className="text-[10px] text-slate-500">{hlp.shareOfTotalPct.toFixed(1)}%</span>
+                          <span className="font-extrabold text-indigo-700 block">
+                            {hlp.refugoRatePct !== null ? `${hlp.refugoRatePct.toFixed(2)}% A.G.` : `${hlp.shareOfTotalPct.toFixed(1)}% part.`}
+                          </span>
+                          <span className="text-[10px] text-slate-500 block">
+                            {hlp.totalRefugoQty} un ({hlp.pointedRefugoQty}ap • {hlp.assetShortageQty}flt)
+                          </span>
                         </div>
                       </div>
                     ))}

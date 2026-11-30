@@ -30,6 +30,7 @@ import {
 } from '../types';
 import { ImageDB, PhotoRecord } from '../imageDb';
 import {
+  computeAuditAssetShortages,
   computeRefugoAnalytics,
   RefugoOriginFilter,
   VehicleRankingSortMode,
@@ -359,9 +360,11 @@ export default function RefugosAvariasDashboard({
       'Posicao',
       'Placa',
       'Criticidade',
-      'Indice_Refugo_Pct',
+      'Indice_Refugo_Total_Pct',
       'Participacao_Total_Pct',
-      'Qtd_Refugada_Un',
+      'Refugos_Apontados_Un',
+      'Faltas_Ativos_Giro_Un',
+      'Total_Refugo_Com_Faltas_Un',
       'Volume_AG_Auditado_Un',
       'Viagens_Com_Refugo',
       'Total_Viagens',
@@ -373,8 +376,8 @@ export default function RefugosAvariasDashboard({
     const rows = sortedVehicles.map((v, idx) => {
       const rateStr = v.refugoRatePct !== null ? v.refugoRatePct.toFixed(2).replace('.', ',') + '%' : 'Sem Vol. AG';
       const shareStr = v.shareOfTotalPct.toFixed(2).replace('.', ',') + '%';
-      const drvs = v.driversInvolved.map(d => `${d.name} (${d.refugoQty} un)`).join(' | ');
-      const hlps = v.helpersInvolved.map(h => `${h.name} (${h.refugoQty} un)`).join(' | ') || 'Sem Ajudante Informado';
+      const drvs = v.driversInvolved.map(d => `${d.name} (${d.refugoQty} un${d.refugoRatePct !== null ? ` - ${d.refugoRatePct.toFixed(2).replace('.', ',')}%` : ''})`).join(' | ');
+      const hlps = v.helpersInvolved.map(h => `${h.name} (${h.refugoQty} un${h.refugoRatePct !== null ? ` - ${h.refugoRatePct.toFixed(2).replace('.', ',')}%` : ''})`).join(' | ') || 'Sem Ajudante Informado';
       const crit = summary.criticalVehiclePlates.has(v.plate) ? 'CRITICO' : 'NORMAL';
       return [
         String(idx + 1),
@@ -382,6 +385,8 @@ export default function RefugosAvariasDashboard({
         crit,
         rateStr,
         shareStr,
+        String(v.pointedRefugoQty),
+        String(v.assetShortageQty),
         String(v.totalRefugoQty),
         String(v.measuredVolume),
         String(v.tripsWithRefugo),
@@ -414,10 +419,10 @@ export default function RefugosAvariasDashboard({
               Logística Reversa & Qualidade de Ativos
             </span>
             <h2 className="font-sans font-extrabold text-xl sm:text-2xl tracking-tight mt-1">
-              Painel Integrado de Refugos, Avarias & Blitz
+              Painel Integrado de Refugos, Faltas de A.G. & Blitz
             </h2>
             <p className="text-slate-400 text-xs mt-1">
-              Dados consolidados de conferência física, Blitz de Refugo e Liga DPO sem duplicidades, com ranking de veículos, motoristas e ajudantes.
+              Indicador atualizado incluindo apontamentos físicos, Blitz de Refugo, Liga DPO e faltas de ativos de giro por veículo, motorista e ajudante.
             </p>
           </div>
 
@@ -434,26 +439,25 @@ export default function RefugosAvariasDashboard({
 
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
           <div className="bg-slate-800/90 p-4 rounded-xl border border-slate-700">
-            <span className="text-[10px] text-slate-400 font-mono uppercase block font-bold">Total de Refugos</span>
+            <span className="text-[10px] text-slate-400 font-mono uppercase block font-bold">Total Refugo + Faltas A.G.</span>
             <span className="text-2xl sm:text-3xl font-sans font-extrabold text-red-400 block mt-1">
               {summary.totalRefugos.toLocaleString('pt-BR')} <span className="text-xs text-slate-400 font-normal">un</span>
             </span>
             <div className="text-[10px] text-slate-400 mt-1.5 flex flex-wrap gap-x-2 gap-y-0.5 font-mono">
-              <span>Rotina: <strong className="text-slate-200">{summary.routineRealRefugos}</strong></span>
+              <span>Apontados: <strong className="text-slate-200">{summary.pointedRefugos}</strong></span>
+              <span>• Faltas A.G.: <strong className="text-rose-300">{summary.assetShortageRefugos}</strong></span>
               <span>• Blitz: <strong className="text-indigo-300">{summary.blitzRefugos}</strong></span>
-              {summary.estimatedRefugos > 0 && (
-                <span>• Est.: <strong className="text-amber-300">{summary.estimatedRefugos}</strong></span>
-              )}
             </div>
           </div>
 
           <div className="bg-slate-800/90 p-4 rounded-xl border border-amber-500/30">
-            <span className="text-[10px] text-amber-400 font-mono uppercase block font-bold">Índice de Refugo (% A.G.)</span>
+            <span className="text-[10px] text-amber-400 font-mono uppercase block font-bold">Índice de Refugo Geral (% A.G.)</span>
             <span className="text-2xl sm:text-3xl font-sans font-extrabold text-amber-400 block mt-1">
               {summary.globalRefugoIndexPct.toFixed(2)}%
             </span>
-            <div className="text-[10px] text-slate-400 mt-1.5 font-mono">
-              {summary.measuredRefugos} un em {summary.totalMeasuredVolume.toLocaleString('pt-BR')} un A.G. auditadas
+            <div className="text-[10px] text-slate-400 mt-1.5 font-mono space-y-0.5">
+              <div>{summary.measuredRefugos.toLocaleString('pt-BR')} un / {summary.totalMeasuredVolume.toLocaleString('pt-BR')} un A.G.</div>
+              <div className="text-slate-500">Sem faltas A.G.: {summary.globalPointedOnlyIndexPct.toFixed(2)}%</div>
             </div>
           </div>
 
@@ -549,6 +553,7 @@ export default function RefugosAvariasDashboard({
               >
                 <option value="todos">Origem: Todas</option>
                 <option value="real">Conferência Real</option>
+                <option value="faltas">Com Faltas de Ativos de Giro</option>
                 <option value="blitz">Somente Blitz de Refugo</option>
                 <option value="estimado">Retroativo / Estimado</option>
               </select>
@@ -851,7 +856,7 @@ export default function RefugosAvariasDashboard({
                 <span>Ranking de Veículos com Maior Percentual de Refugo</span>
               </h3>
               <p className="text-xxs text-slate-500 mt-0.5">
-                Cálculo: <strong className="font-mono">(Refugos / Volume de Ativos de Giro Conferidos) × 100</strong>. Índice global atual:{' '}
+                Cálculo: <strong className="font-mono">((Refugos Apontados + Faltas de A.G.) / Volume de A.G. Conferidos) × 100</strong>. Índice global atual:{' '}
                 <strong className="font-mono text-red-600">{summary.globalRefugoIndexPct.toFixed(2)}%</strong>.
               </p>
             </div>
@@ -902,7 +907,7 @@ export default function RefugosAvariasDashboard({
           {/* Vehicle Ranking List */}
           {sortedVehicles.length === 0 ? (
             <div className="bg-white rounded-2xl border border-dashed border-slate-300 p-12 text-center text-xs text-slate-400 italic">
-              Nenhum veículo com refugo encontrado para os filtros aplicados.
+              Nenhum veículo com refugo ou falta de ativo encontrado para os filtros aplicados.
             </div>
           ) : (
             <div className="space-y-3">
@@ -946,13 +951,18 @@ export default function RefugosAvariasDashboard({
                                   Veículo Crítico
                                 </span>
                               )}
+                              {v.assetShortageQty > 0 && (
+                                <span className="bg-rose-100 text-rose-800 border border-rose-200 font-mono text-[10px] font-bold px-2 py-0.5 rounded uppercase">
+                                  {v.assetShortageQty} Falta A.G.
+                                </span>
+                              )}
                               {v.blitzTrips > 0 && (
                                 <span className="bg-indigo-100 text-indigo-800 font-mono text-[10px] font-bold px-2 py-0.5 rounded uppercase">
                                   {v.blitzTrips} Blitz
                                 </span>
                               )}
                               <span className="text-[11px] font-mono text-slate-500">
-                                {v.tripsWithRefugo}/{v.totalTrips} viagens com refugo ({v.incidenceRatePct.toFixed(0)}%)
+                                {v.tripsWithRefugo}/{v.totalTrips} viagens ({v.incidenceRatePct.toFixed(0)}%)
                               </span>
                             </div>
                             <div className="text-xs text-slate-500 mt-1">
@@ -976,10 +986,13 @@ export default function RefugosAvariasDashboard({
                             </strong>
                           </div>
                           <div className="bg-slate-50 border border-slate-200 px-3 py-2 rounded-xl">
-                            <span className="text-[9px] font-mono font-bold text-slate-500 uppercase block">Refugado</span>
+                            <span className="text-[9px] font-mono font-bold text-slate-500 uppercase block">Total c/ Faltas</span>
                             <strong className="font-mono text-base font-extrabold text-slate-900">
                               {v.totalRefugoQty} un
                             </strong>
+                            <span className="text-[9px] font-mono text-slate-400 block">
+                              Ap:{v.pointedRefugoQty} • Flt:{v.assetShortageQty}
+                            </span>
                           </div>
                           <div className="bg-slate-50 border border-slate-200 px-3 py-2 rounded-xl">
                             <span className="text-[9px] font-mono font-bold text-slate-500 uppercase block">A.G. Auditado</span>
@@ -1012,13 +1025,22 @@ export default function RefugosAvariasDashboard({
                                 className="flex items-center justify-between text-xs bg-white px-2.5 py-1.5 rounded-lg border border-slate-100"
                               >
                                 <div className="min-w-0 pr-2">
-                                  <span className="font-bold text-slate-800 block truncate">{drv.name}</span>
+                                  <div className="flex items-center gap-1.5 min-w-0">
+                                    <span className="font-bold text-slate-800 block truncate">{drv.name}</span>
+                                    {drv.key === 'DIARISTA_UNIFICADO' && (
+                                      <span className="text-[9px] font-bold uppercase bg-amber-100 text-amber-800 border border-amber-200 px-1.5 py-0.5 rounded shrink-0">
+                                        Unificado
+                                      </span>
+                                    )}
+                                  </div>
                                   <span className="text-[10px] font-mono text-slate-400">
-                                    {drv.id} • {drv.tripsWithRefugo}/{drv.tripsCount} viagens
+                                    {drv.key === 'DIARISTA_UNIFICADO' ? 'Motoristas não cadastrados' : drv.id} • Ap:{drv.pointedRefugoQty} / Flt:{drv.assetShortageQty} • {drv.tripsWithRefugo}/{drv.tripsCount} viagens
                                   </span>
                                 </div>
                                 <div className="text-right shrink-0 font-mono">
-                                  <strong className="text-red-600 block">{drv.refugoQty} un</strong>
+                                  <strong className="text-red-600 block">
+                                    {drv.refugoQty} un {drv.refugoRatePct !== null ? `(${drv.refugoRatePct.toFixed(2)}%)` : ''}
+                                  </strong>
                                   <span className="text-[10px] text-slate-500">
                                     {drv.shareInVehiclePct.toFixed(0)}% da placa
                                   </span>
@@ -1045,11 +1067,13 @@ export default function RefugosAvariasDashboard({
                                 <div className="min-w-0 pr-2">
                                   <span className="font-bold text-slate-800 block truncate">{hlp.name}</span>
                                   <span className="text-[10px] font-mono text-slate-400">
-                                    {hlp.id} • {hlp.tripsWithRefugo}/{hlp.tripsCount} viagens
+                                    {hlp.id} • Ap:{hlp.pointedRefugoQty} / Flt:{hlp.assetShortageQty} • {hlp.tripsWithRefugo}/{hlp.tripsCount} viagens
                                   </span>
                                 </div>
                                 <div className="text-right shrink-0 font-mono">
-                                  <strong className="text-indigo-700 block">{hlp.refugoQty} un</strong>
+                                  <strong className="text-indigo-700 block">
+                                    {hlp.refugoQty} un {hlp.refugoRatePct !== null ? `(${hlp.refugoRatePct.toFixed(2)}%)` : ''}
+                                  </strong>
                                   <span className="text-[10px] text-slate-500">
                                     {hlp.shareInVehiclePct.toFixed(0)}% da placa
                                   </span>
@@ -1089,7 +1113,9 @@ export default function RefugosAvariasDashboard({
                               <th className="py-2 pr-3">Mapa</th>
                               <th className="py-2 pr-3">Motorista</th>
                               <th className="py-2 pr-3">Ajudante</th>
-                              <th className="py-2 pr-3 text-right">Refugo</th>
+                              <th className="py-2 pr-3 text-right">Apontado</th>
+                              <th className="py-2 pr-3 text-right">Falta A.G.</th>
+                              <th className="py-2 pr-3 text-right">Total</th>
                               <th className="py-2 pr-3 text-right">Vol. A.G.</th>
                               <th className="py-2 pr-3 text-right">% Refugo</th>
                               <th className="py-2">Motivos / Origem</th>
@@ -1116,7 +1142,13 @@ export default function RefugosAvariasDashboard({
                                 </td>
                                 <td className="py-2 pr-3 font-semibold text-slate-800">{rec.driverName}</td>
                                 <td className="py-2 pr-3 text-slate-700">{rec.helperName}</td>
-                                <td className="py-2 pr-3 text-right font-mono font-bold text-red-600">
+                                <td className="py-2 pr-3 text-right font-mono text-slate-700">
+                                  {rec.pointedRefugoQty} un
+                                </td>
+                                <td className="py-2 pr-3 text-right font-mono font-bold text-rose-600">
+                                  {rec.assetShortageQty > 0 ? `${rec.assetShortageQty} un` : '-'}
+                                </td>
+                                <td className="py-2 pr-3 text-right font-mono font-bold text-red-700">
                                   {rec.refugoQty} un
                                 </td>
                                 <td className="py-2 pr-3 text-right font-mono text-slate-600">
@@ -1147,7 +1179,7 @@ export default function RefugosAvariasDashboard({
                   <span>Motoristas e Ajudantes Envolvidos nos Veículos com Maior % de Refugo</span>
                 </h3>
                 <p className="text-xxs text-slate-500 mt-0.5">
-                  Identifique quem conduziu e auxiliou os veículos críticos para ações de treinamento e prevenção.
+                  Percentual individual de refugo (incluindo faltas de ativos de giro) por colaborador e veículos operados.
                 </p>
               </div>
 
@@ -1181,7 +1213,7 @@ export default function RefugosAvariasDashboard({
                     <UserCheck className="h-4 w-4 text-red-600" />
                     <span>Motoristas ({displayedDrivers.length})</span>
                   </h4>
-                  <span className="text-[10px] font-mono text-slate-400">Ordenado por volume refugado</span>
+                  <span className="text-[10px] font-mono text-slate-400">Ordenado por % refugo / volume</span>
                 </div>
 
                 <div className="space-y-2.5 max-h-[460px] overflow-y-auto pr-1">
@@ -1197,21 +1229,28 @@ export default function RefugosAvariasDashboard({
                               #{idx + 1}
                             </span>
                             <span className="font-sans font-bold text-slate-900 text-xs truncate">{drv.name}</span>
+                            {drv.key === 'DIARISTA_UNIFICADO' && (
+                              <span className="text-[9px] font-bold uppercase bg-amber-100 text-amber-800 border border-amber-200 px-1.5 py-0.5 rounded shrink-0">
+                                Índice Único (Não Cadastrados)
+                              </span>
+                            )}
                           </div>
                           <span className="block text-[10px] font-mono text-slate-500 mt-1">
-                            Matrícula: <strong>{drv.id}</strong> • {drv.tripsWithRefugo}/{drv.totalTrips} viagens c/ refugo • Motivo:{' '}
-                            <strong className="text-slate-700">{drv.topReason}</strong>
+                            Matrícula: <strong>{drv.id}</strong> • Apont: {drv.pointedRefugoQty} / Falta A.G.: {drv.assetShortageQty} • {drv.tripsWithRefugo}/{drv.totalTrips} viagens
+                          </span>
+                          <span className="block text-[10px] font-mono text-slate-500">
+                            Principal ofensa: <strong className="text-slate-700">{drv.topReason}</strong>
                           </span>
                         </div>
 
                         <div className="text-right shrink-0">
                           <strong className="font-mono text-sm text-red-600 block">
-                            {teamFilterCriticalOnly ? drv.criticalRefugoQty : drv.totalRefugoQty} un
-                          </strong>
-                          <span className="text-[10px] font-mono text-slate-500 block">
                             {drv.refugoRatePct !== null
-                              ? `${drv.refugoRatePct.toFixed(2)}% A.G.`
-                              : `${drv.shareOfTotalPct.toFixed(1)}% total`}
+                              ? `${drv.refugoRatePct.toFixed(2)}%`
+                              : `${drv.shareOfTotalPct.toFixed(1)}% part.`}
+                          </strong>
+                          <span className="text-[10px] font-mono text-slate-600 font-bold block">
+                            {teamFilterCriticalOnly ? drv.criticalRefugoQty : drv.totalRefugoQty} un
                           </span>
                         </div>
                       </div>
@@ -1251,7 +1290,7 @@ export default function RefugosAvariasDashboard({
                     <Users className="h-4 w-4 text-indigo-600" />
                     <span>Ajudantes ({displayedHelpers.length})</span>
                   </h4>
-                  <span className="text-[10px] font-mono text-slate-400">Ordenado por volume refugado</span>
+                  <span className="text-[10px] font-mono text-slate-400">Ordenado por % refugo / volume</span>
                 </div>
 
                 <div className="space-y-2.5 max-h-[460px] overflow-y-auto pr-1">
@@ -1269,19 +1308,21 @@ export default function RefugosAvariasDashboard({
                             <span className="font-sans font-bold text-slate-900 text-xs truncate">{hlp.name}</span>
                           </div>
                           <span className="block text-[10px] font-mono text-slate-500 mt-1">
-                            ID: <strong>{hlp.id}</strong> • {hlp.tripsWithRefugo}/{hlp.totalTrips} viagens c/ refugo • Motivo:{' '}
-                            <strong className="text-slate-700">{hlp.topReason}</strong>
+                            ID: <strong>{hlp.id}</strong> • Apont: {hlp.pointedRefugoQty} / Falta A.G.: {hlp.assetShortageQty} • {hlp.tripsWithRefugo}/{hlp.totalTrips} viagens
+                          </span>
+                          <span className="block text-[10px] font-mono text-slate-500">
+                            Principal ofensa: <strong className="text-slate-700">{hlp.topReason}</strong>
                           </span>
                         </div>
 
                         <div className="text-right shrink-0">
                           <strong className="font-mono text-sm text-indigo-700 block">
-                            {teamFilterCriticalOnly ? hlp.criticalRefugoQty : hlp.totalRefugoQty} un
-                          </strong>
-                          <span className="text-[10px] font-mono text-slate-500 block">
                             {hlp.refugoRatePct !== null
-                              ? `${hlp.refugoRatePct.toFixed(2)}% A.G.`
-                              : `${hlp.shareOfTotalPct.toFixed(1)}% total`}
+                              ? `${hlp.refugoRatePct.toFixed(2)}%`
+                              : `${hlp.shareOfTotalPct.toFixed(1)}% part.`}
+                          </strong>
+                          <span className="text-[10px] font-mono text-slate-600 font-bold block">
+                            {teamFilterCriticalOnly ? hlp.criticalRefugoQty : hlp.totalRefugoQty} un
                           </span>
                         </div>
                       </div>
@@ -1471,7 +1512,9 @@ export default function RefugosAvariasDashboard({
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
               {summary.filteredAuditsWithRefugos.map(audit => {
                 const routineQty = (audit.refugos || []).reduce((s, r) => s + (Number(r.qty) || 0), 0);
-                const totalQty = Math.max(routineQty, Number(audit.blitzAvariasFound) || 0);
+                const pointedQty = Math.max(routineQty, Number(audit.blitzAvariasFound) || 0);
+                const shortageInfo = computeAuditAssetShortages(audit);
+                const totalQty = pointedQty + shortageInfo.shortageQty;
                 const matchedRoute =
                   routeByMap.get((audit.routeMap || '').trim().toUpperCase()) ||
                   routeByMap.get(normalizeMapCode(audit.routeMap || '').toUpperCase());
@@ -1510,6 +1553,11 @@ export default function RefugosAvariasDashboard({
                                 BLITZ
                               </span>
                             )}
+                            {shortageInfo.shortageQty > 0 && (
+                              <span className="text-[8px] bg-rose-100 text-rose-800 border border-rose-200 font-extrabold px-1.5 py-0.5 rounded uppercase font-mono">
+                                FALTA A.G.
+                              </span>
+                            )}
                             {audit.isEstimated && (
                               <span className="text-[8px] bg-amber-100 text-amber-900 border border-amber-300 font-extrabold px-1.5 py-0.5 rounded uppercase font-mono">
                                 ESTIMADO
@@ -1546,9 +1594,9 @@ export default function RefugosAvariasDashboard({
 
                     <div className="space-y-1.5">
                       <span className="text-[9px] font-extrabold text-slate-400 uppercase tracking-wider block">
-                        Itens Danificados
+                        Itens Danificados & Faltas de A.G.
                       </span>
-                      <div className="space-y-1 max-h-32 overflow-y-auto pr-1">
+                      <div className="space-y-1 max-h-36 overflow-y-auto pr-1">
                         {(audit.refugos || []).map((ref, rIdx) => (
                           <div
                             key={ref.id || rIdx}
@@ -1562,6 +1610,22 @@ export default function RefugosAvariasDashboard({
                             </div>
                             <span className="font-mono font-extrabold text-slate-900 bg-white border border-slate-200 px-1.5 py-0.5 rounded text-xxs shrink-0">
                               {ref.qty} un
+                            </span>
+                          </div>
+                        ))}
+                        {shortageInfo.shortageItems.map((sItem, sIdx) => (
+                          <div
+                            key={`shortage_${sItem.assetId}_${sIdx}`}
+                            className="flex justify-between items-center text-xxs p-1.5 bg-rose-50/80 rounded-lg border border-rose-200/70"
+                          >
+                            <div className="space-y-0.5 truncate max-w-[180px]">
+                              <span className="font-sans font-bold text-rose-900 uppercase block truncate">
+                                {sItem.assetName}
+                              </span>
+                              <span className="text-[9px] text-rose-700 font-bold uppercase">FALTA DE ATIVO DE GIRO</span>
+                            </div>
+                            <span className="font-mono font-extrabold text-rose-900 bg-white border border-rose-200 px-1.5 py-0.5 rounded text-xxs shrink-0">
+                              {sItem.qty} un
                             </span>
                           </div>
                         ))}

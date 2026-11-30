@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { User, Driver, Vehicle, Product, ActiveAsset, AuditSession, AuditItem, AuditAssetItem, AuditExchangeItem, ReturnForecast, FiscalAlert, ImportedRoute, CarregamentoProcess, Empilhador, isTreatableAssetId, getAssetCode, getAssetCanonicalName, normalizeMapCode } from '../types';
 import { ImageDB, PhotoRecord } from '../imageDb';
 import { DEFAULT_ACTIVE_ASSETS } from '../data';
+import { isOfficiallyRegisteredDriver } from '../utils/refugoAnalytics';
 import { isClientFirebaseActive, saveDirectlyToFirestore, saveTargetedBatchToFirestore } from '../clientFirebase';
 import { 
   Play, ClipboardCheck, Search, Plus, Trash2, ArrowRight, AlertTriangle, 
@@ -183,11 +184,30 @@ export default function ConferenteView({
   onSaveEmpilhadores,
   onNavigateTab
 }: ConferenteViewProps) {
-  const getDriverName = (id: string) => id === 'temporario' ? 'Temporário' : (drivers.find(d => d.id === id)?.name || id);
+  const registeredMotoristas = useMemo(
+    () => (drivers || []).filter(d => d.role === 'MOTORISTA' && isOfficiallyRegisteredDriver(d)),
+    [drivers]
+  );
+  const registeredAjudantes = useMemo(
+    () => (drivers || []).filter(d => d.role === 'AJUDANTE' && isOfficiallyRegisteredDriver(d)),
+    [drivers]
+  );
+  const isRegisteredCollabId = (id?: string) => {
+    if (!id) return false;
+    const found = (drivers || []).find(d => d.id === id);
+    return isOfficiallyRegisteredDriver(found);
+  };
+
+  const getDriverName = (id: string) => {
+    if (!id || id === 'temporario' || id === 'DIARISTA') return 'Diarista (Não Cadastrado)';
+    return drivers.find(d => d.id === id)?.name || id;
+  };
   const getHelperName = (id?: string) => id ? drivers.find(d => d.id === id)?.name || id : 'Sem ajudante';
 
   // Navigation / active sub-view
   const [activeSession, setActiveSession] = useState<AuditSession | null>(null);
+  const [inlineAssignDriverId, setInlineAssignDriverId] = useState('');
+  const [inlineAssignHelperId, setInlineAssignHelperId] = useState('');
   const [isFinishingAudit, setIsFinishingAudit] = useState(false);
   const isMobileViewport = useIsMobileViewport();
 
@@ -635,11 +655,12 @@ export default function ConferenteView({
     }
   };
 
-  const findRegisteredDriver = (val: string): Driver | null => {
+  const findRegisteredDriver = (val: string, roleFilter: 'MOTORISTA' | 'AJUDANTE' = 'MOTORISTA'): Driver | null => {
     if (!val) return null;
     const rawValUpper = val.trim().toUpperCase();
     if (!rawValUpper) return null;
 
+    const eligibleDrivers = (drivers || []).filter(d => d && isOfficiallyRegisteredDriver(d) && d.role === roleFilter);
     const removeAccents = (str: string) => (str || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
     const normalizeId = (id: string) => (id || '').toUpperCase().replace(/^G/, '').replace(/^0+/, '').trim();
     const toNumericOnly = (str: string) => (str || '').replace(/\D/g, '').replace(/^0+/, '');
@@ -647,18 +668,18 @@ export default function ConferenteView({
     // 1. Numeric-only match (e.g. "1053" matches "G1053" or "1053")
     const inputNumeric = toNumericOnly(rawValUpper);
     if (inputNumeric) {
-      const foundByNumeric = (drivers || []).find(d => d && (toNumericOnly(d.id || '') === inputNumeric || (d.cpf && toNumericOnly(d.cpf) === inputNumeric)));
+      const foundByNumeric = eligibleDrivers.find(d => toNumericOnly(d.id || '') === inputNumeric || (d.cpf && toNumericOnly(d.cpf) === inputNumeric));
       if (foundByNumeric) return foundByNumeric;
     }
 
     // 2. Exact match on ID
-    let found = (drivers || []).find(d => d && (d.id || '').toUpperCase() === rawValUpper);
+    let found = eligibleDrivers.find(d => (d.id || '').toUpperCase() === rawValUpper);
     if (found) return found;
 
     // 3. Normalize ID match (remove leading G and zeros)
     const cleanVal = rawValUpper.replace(/^G/, '').replace(/^0+/, '').trim();
     if (cleanVal) {
-      found = (drivers || []).find(d => d && normalizeId(d.id || '') === cleanVal);
+      found = eligibleDrivers.find(d => normalizeId(d.id || '') === cleanVal);
       if (found) return found;
     }
 
@@ -668,8 +689,7 @@ export default function ConferenteView({
       for (const seq of digitSequences) {
         const cleanSeq = seq.replace(/^0+/, '');
         if (cleanSeq) {
-          found = (drivers || []).find(d => {
-            if (!d) return false;
+          found = eligibleDrivers.find(d => {
             const dbCleanId = normalizeId(d.id || '');
             const dbNumericOnly = toNumericOnly(d.id || '');
             return dbCleanId === cleanSeq || dbNumericOnly === cleanSeq;
@@ -681,12 +701,12 @@ export default function ConferenteView({
 
     // 5. Exact name match with accent stripping
     const normalizedVal = removeAccents(rawValUpper);
-    found = (drivers || []).find(d => d && d.name && removeAccents((d.name || '').toUpperCase()) === normalizedVal);
+    found = eligibleDrivers.find(d => d.name && removeAccents((d.name || '').toUpperCase()) === normalizedVal);
     if (found) return found;
 
     // 6. Partial name match (contains)
-    found = (drivers || []).find(d => {
-      if (!d || !d.name) return false;
+    found = eligibleDrivers.find(d => {
+      if (!d.name) return false;
       const dbName = removeAccents(d.name.toUpperCase());
       return dbName.includes(normalizedVal) || normalizedVal.includes(dbName);
     });
@@ -695,8 +715,8 @@ export default function ConferenteView({
     // 7. Token-based match (e.g. "ADELSON ARAUJO" matches "ADELSON SANTOS DE ARAUJO")
     const valTokens = normalizedVal.split(/\s+/).filter(t => t.length > 2);
     if (valTokens.length >= 2) {
-      found = (drivers || []).find(d => {
-        if (!d || !d.name) return false;
+      found = eligibleDrivers.find(d => {
+        if (!d.name) return false;
         const dbTokens = removeAccents(d.name.toUpperCase()).split(/\s+/);
         const matchCount = valTokens.filter(vt => dbTokens.includes(vt)).length;
         return matchCount >= Math.min(2, valTokens.length);
@@ -717,9 +737,9 @@ export default function ConferenteView({
     const dId = (routeInfo as any).driverId;
     const dName = (routeInfo as any).driverName;
 
-    // 1. Try finding by driverId first
+    // 1. Try finding officially registered driver by driverId first
     if (dId && dId !== 'solicitar_cadastro') {
-      const matchedById = findRegisteredDriver(dId);
+      const matchedById = findRegisteredDriver(dId, 'MOTORISTA');
       if (matchedById) {
         setDriverId(matchedById.id);
         setTempDriverName('');
@@ -727,9 +747,9 @@ export default function ConferenteView({
       }
     }
 
-    // 2. Try finding by driverName
+    // 2. Try finding officially registered driver by driverName
     if (dName && dName !== 'Não informado' && dName !== 'Motorista Não Informado') {
-      const matchedByName = findRegisteredDriver(dName);
+      const matchedByName = findRegisteredDriver(dName, 'MOTORISTA');
       if (matchedByName) {
         setDriverId(matchedByName.id);
         setTempDriverName('');
@@ -737,10 +757,10 @@ export default function ConferenteView({
       }
     }
 
-    // 3. Fallback
+    // 3. Fallback: mark as Diarista/Temporário (unregistered) so conferente must pair with a registered Ajudante or pick a registered Motorista
     const fallbackVal = dName || dId;
     if (fallbackVal && fallbackVal !== 'Não informado') {
-      setDriverId('solicitar_cadastro');
+      setDriverId('temporario');
       setTempDriverName(fallbackVal.toUpperCase());
     } else {
       setDriverId('');
@@ -1275,24 +1295,21 @@ export default function ConferenteView({
     const hName = routeInfo.helperName;
 
     if (hId && hId !== 'solicitar_cadastro') {
-      const byId = drivers.find(d => d.id.toUpperCase() === hId.trim().toUpperCase());
-      if (byId) {
-        setHelperId(byId.id);
+      const matchedById = findRegisteredDriver(hId, 'AJUDANTE');
+      if (matchedById) {
+        setHelperId(matchedById.id);
         setTempHelperName('');
         return;
       }
     }
     if (hName && hName !== 'Sem ajudante' && hName !== 'Não informado' && hName !== 'N/A') {
-      const removeAccents = (str: string) => (str || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim().toUpperCase();
-      const target = removeAccents(hName);
-      const byName = drivers.find(d => d.role === 'AJUDANTE' && removeAccents(d.name) === target)
-        || drivers.find(d => removeAccents(d.name).includes(target) || target.includes(removeAccents(d.name)));
-      if (byName) {
-        setHelperId(byName.id);
+      const matchedByName = findRegisteredDriver(hName, 'AJUDANTE');
+      if (matchedByName) {
+        setHelperId(matchedByName.id);
         setTempHelperName('');
         return;
       }
-      setHelperId('solicitar_cadastro');
+      setHelperId('');
       setTempHelperName(hName.trim().toUpperCase());
       return;
     }
@@ -1417,8 +1434,15 @@ export default function ConferenteView({
 
   const handleStartNewSession = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!routeMap || !plate || !driverId || !arrivalKm) {
-      alert('Por favor, preencha todos os campos obrigatórios (Mapa, Placa, Motorista e KM).');
+    if (!routeMap || !plate || !arrivalKm) {
+      alert('Por favor, preencha os campos obrigatórios (Mapa, Placa e KM de Chegada).');
+      return;
+    }
+
+    const hasRegisteredFormDriver = isRegisteredCollabId(driverId);
+    const hasRegisteredFormHelper = isRegisteredCollabId(helperId);
+    if (!hasRegisteredFormDriver && !hasRegisteredFormHelper) {
+      alert('BLOQUEIO DE CONFERÊNCIA: O conferente não pode conferir sem colocar pelo menos um Motorista OU um Ajudante cadastrado na plataforma (ou um ou outro).');
       return;
     }
 
@@ -1453,7 +1477,7 @@ export default function ConferenteView({
     }
 
     // Handle temporary driver and helper registrations (batch save to avoid state overwrites)
-    let finalDriverId = driverId;
+    let finalDriverId = driverId || (hasRegisteredFormHelper ? 'temporario' : '');
     let finalHelperId = helperId;
     let updatedDrivers = [...drivers];
     let driversChanged = false;
@@ -2380,6 +2404,13 @@ export default function ConferenteView({
       alert(`O mapa ${latestAudit.routeMap} já foi finalizado pela conciliação fiscal. Esta tela será fechada para evitar alteração indevida.`);
       localStorage.removeItem('conferente_active_session_id');
       setActiveSession(null);
+      return;
+    }
+
+    const sessionHasRegisteredCollab = isRegisteredCollabId(activeSession.driverId) || isRegisteredCollabId(activeSession.helperId);
+    if (!sessionHasRegisteredCollab) {
+      alert('BLOQUEIO DE CONFERÊNCIA: É obrigatório vincular pelo menos um Motorista OU um Ajudante cadastrado na plataforma antes de finalizar a conferência.');
+      document.getElementById('collab_required_banner')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
       return;
     }
 
@@ -3951,8 +3982,7 @@ export default function ConferenteView({
                                 } else {
                                   setDriverId('');
                                 }
-                                const foundHelper = route.helperName ? drivers.find(d => d.role === 'AJUDANTE' && d.name.toLowerCase() === route.helperName?.toLowerCase()) : undefined;
-                                setHelperId(foundHelper?.id || (route as any).helperId || '');
+                                autoSelectHelperForRoute({ helperId: (route as any).helperId, helperName: route.helperName });
                               }
                             }}
                             title={route.audit ? "Clique para abrir e conferir este mapa" : "Clique para selecionar apenas este mapa"}
@@ -4212,10 +4242,9 @@ export default function ConferenteView({
 
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    Prestador de Contas (Motorista) <span className="text-red-500 font-extrabold">*</span>
+                    Prestador de Contas (Motorista) {isRegisteredCollabId(helperId) ? '(Opcional se Ajudante cadastrado)' : <span className="text-red-500 font-extrabold">*</span>}
                   </label>
                   <select
-                    required
                     value={driverId}
                     onChange={(e) => {
                       const val = e.target.value;
@@ -4224,9 +4253,9 @@ export default function ConferenteView({
                     className="w-full text-sm bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-slate-900 focus:outline-none focus:ring-2 focus:ring-amber-500"
                   >
                     <option value="">Selecione...</option>
-                    <option value="temporario">Temporário</option>
+                    <option value="temporario">Diarista / Temporário (Não Cadastrado)</option>
                     <option value="solicitar_cadastro">⚠️ Não localizado (Solicitar Cadastro)...</option>
-                    {drivers.filter(d => d.role === 'MOTORISTA').map(d => (
+                    {registeredMotoristas.map(d => (
                       <option key={d.id} value={d.id}>{d.name} ({d.id})</option>
                     ))}
                   </select>
@@ -4246,28 +4275,28 @@ export default function ConferenteView({
                       className="w-full text-sm bg-white border border-slate-200 rounded-lg p-2.5 text-slate-900 focus:outline-none focus:ring-2 focus:ring-amber-500 uppercase font-bold"
                     />
                     <span className="text-[10px] text-amber-700 font-medium block">
-                      Será gerado um registro temporário visível para homologação do gestor.
+                      Será gerado um registro temporário visível para homologação do gestor (índice agrupado em Diarista até homologação).
                     </span>
                   </div>
                 )}
 
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    Ajudante {driverId === 'temporario' ? <span className="text-red-500 font-extrabold">* (Obrigatório)</span> : '(Opcional)'}
+                    Ajudante {!isRegisteredCollabId(driverId) ? <span className="text-red-500 font-extrabold">* (Obrigatório sem motorista cadastrado)</span> : '(Opcional)'}
                   </label>
                   <select
-                    required={driverId === 'temporario'}
+                    required={!isRegisteredCollabId(driverId)}
                     value={helperId}
                     onChange={(e) => setHelperId(e.target.value)}
                     className={`w-full text-sm rounded-lg p-2.5 text-slate-900 focus:outline-none focus:ring-2 ${
-                      driverId === 'temporario'
-                        ? 'bg-amber-50 border-amber-300 focus:ring-amber-500 border-2'
+                      !isRegisteredCollabId(driverId) && !isRegisteredCollabId(helperId)
+                        ? 'bg-red-50 border-red-300 focus:ring-red-500 border-2'
                         : 'bg-slate-50 border border-slate-200 focus:ring-amber-500'
                     }`}
                   >
                     <option value="">Selecione...</option>
                     <option value="solicitar_cadastro">⚠️ Não localizado (Solicitar Cadastro)...</option>
-                    {drivers.filter(d => d.role === 'AJUDANTE').map(d => (
+                    {registeredAjudantes.map(d => (
                       <option key={d.id} value={d.id}>{d.name} ({d.id})</option>
                     ))}
                   </select>
@@ -4292,9 +4321,23 @@ export default function ConferenteView({
                   </div>
                 )}
 
+                {!isRegisteredCollabId(driverId) && !isRegisteredCollabId(helperId) && (
+                  <div className="bg-red-50 border border-red-200 rounded-lg p-3 text-xs text-red-800 flex items-start space-x-2">
+                    <Lock className="h-4 w-4 text-red-600 shrink-0 mt-0.5" />
+                    <span>
+                      <strong>Bloqueio de Conferência:</strong> Selecione pelo menos um <strong>Motorista</strong> ou um <strong>Ajudante</strong> cadastrado na plataforma para liberar a conferência.
+                    </span>
+                  </div>
+                )}
+
                 <button
                   type="submit"
-                  className="w-full bg-slate-900 hover:bg-slate-800 text-white font-semibold py-3 px-4 rounded-lg shadow-md hover:shadow-lg transition-all flex items-center justify-center space-x-2"
+                  disabled={!isRegisteredCollabId(driverId) && !isRegisteredCollabId(helperId)}
+                  className={`w-full font-semibold py-3 px-4 rounded-lg shadow-md transition-all flex items-center justify-center space-x-2 ${
+                    !isRegisteredCollabId(driverId) && !isRegisteredCollabId(helperId)
+                      ? 'bg-slate-300 text-slate-500 cursor-not-allowed'
+                      : 'bg-slate-900 hover:bg-slate-800 text-white hover:shadow-lg cursor-pointer'
+                  }`}
                 >
                   <Play className="h-4 w-4 text-amber-500" />
                   <span>Iniciar Conferência Física</span>
@@ -4492,7 +4535,82 @@ export default function ConferenteView({
           )}
 
           {/* Dual Category Grid: PA and AG */}
-          {activeSession.isSuspended ? (
+          {(!isRegisteredCollabId(activeSession.driverId) && !isRegisteredCollabId(activeSession.helperId)) ? (
+            <div id="collab_required_banner" className="bg-white rounded-2xl border-2 border-red-300 p-6 sm:p-8 max-w-2xl mx-auto shadow-md space-y-5 animate-fade-in">
+              <div className="flex items-start space-x-3">
+                <div className="bg-red-100 p-2.5 rounded-xl text-red-600 shrink-0">
+                  <Lock className="h-6 w-6" />
+                </div>
+                <div>
+                  <h3 className="font-sans font-bold text-base text-red-900 uppercase">
+                    Conferência Bloqueada: Motorista ou Ajudante Cadastrado Obrigatório
+                  </h3>
+                  <p className="text-xs text-slate-600 mt-1">
+                    Esta conferência não possui nenhum motorista nem ajudante oficialmente cadastrado vinculado. Selecione pelo menos <strong>um Motorista</strong> ou <strong>um Ajudante</strong> cadastrado na plataforma abaixo para liberar a contagem física.
+                  </p>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">Motorista Cadastrado</label>
+                  <select
+                    value={inlineAssignDriverId}
+                    onChange={(e) => setInlineAssignDriverId(e.target.value)}
+                    className="w-full text-sm bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-slate-900"
+                  >
+                    <option value="">Manter atual ({getDriverName(activeSession.driverId)})</option>
+                    {registeredMotoristas.map(d => (
+                      <option key={d.id} value={d.id}>{d.name} ({d.id})</option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">Ajudante Cadastrado</label>
+                  <select
+                    value={inlineAssignHelperId}
+                    onChange={(e) => setInlineAssignHelperId(e.target.value)}
+                    className="w-full text-sm bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-slate-900"
+                  >
+                    <option value="">Selecione um ajudante...</option>
+                    {registeredAjudantes.map(d => (
+                      <option key={d.id} value={d.id}>{d.name} ({d.id})</option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                disabled={!isRegisteredCollabId(inlineAssignDriverId) && !isRegisteredCollabId(inlineAssignHelperId)}
+                onClick={() => {
+                  const hasD = isRegisteredCollabId(inlineAssignDriverId);
+                  const hasH = isRegisteredCollabId(inlineAssignHelperId);
+                  if (!hasD && !hasH) return;
+                  const nowStr = new Date().toISOString();
+                  const updatedSession: AuditSession = {
+                    ...activeSession,
+                    driverId: hasD ? inlineAssignDriverId : activeSession.driverId,
+                    helperId: hasH ? inlineAssignHelperId : activeSession.helperId,
+                    updatedAt: nowStr,
+                    lastUpdatedBy: currentUser.name
+                  };
+                  setActiveSession(updatedSession);
+                  onSaveAudits(audits.map(a => a.id === updatedSession.id ? updatedSession : a));
+                  setInlineAssignDriverId('');
+                  setInlineAssignHelperId('');
+                }}
+                className={`w-full py-3 px-4 rounded-xl font-bold text-xs uppercase tracking-wider transition flex items-center justify-center space-x-2 ${
+                  isRegisteredCollabId(inlineAssignDriverId) || isRegisteredCollabId(inlineAssignHelperId)
+                    ? 'bg-red-600 hover:bg-red-700 text-white cursor-pointer shadow-sm'
+                    : 'bg-slate-200 text-slate-400 cursor-not-allowed'
+                }`}
+              >
+                <CheckCircle2 className="h-4 w-4" />
+                <span>Vincular Cadastro e Liberar Conferência</span>
+              </button>
+            </div>
+          ) : activeSession.isSuspended ? (
             <div className="bg-white rounded-2xl border border-red-200 p-8 text-center space-y-6 max-w-2xl mx-auto shadow-md animate-fade-in" id="suspension_view">
               <div className="mx-auto h-16 w-16 bg-red-100 rounded-full flex items-center justify-center">
                 <AlertTriangle className="h-10 w-10 text-red-600 animate-pulse" />
