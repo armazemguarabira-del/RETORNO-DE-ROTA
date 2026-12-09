@@ -12,6 +12,7 @@ import {
 
 export type RefugoOriginFilter = 'todos' | 'real' | 'blitz' | 'estimado' | 'faltas';
 export type VehicleRankingSortMode = 'maior_indice' | 'maior_participacao' | 'maior_volume';
+export type CollaboratorRankingSortMode = 'maior_indice' | 'maior_volume' | 'maior_participacao' | 'maior_incidencia';
 
 export interface RefugoAnalyticsFilter {
   startDate?: string;
@@ -52,6 +53,7 @@ export interface VehicleTripRefugoDetail {
   measuredVolume: number;
   refugoRatePct: number | null;
   isBlitz: boolean;
+  isBlitzExecuted?: boolean;
   isEstimated: boolean;
   motivesSummary: string;
   source: 'audit' | 'liga_blitz';
@@ -94,6 +96,9 @@ export interface GlobalPersonRefugoItem {
   shareOfTotalPct: number;
   totalTrips: number;
   tripsWithRefugo: number;
+  incidenceRatePct: number;
+  blitzTrips: number;
+  blitzRefugoQty: number;
   platesMap: Record<string, number>;
   platesList: Array<{ plate: string; refugoQty: number; refugoRatePct: number | null }>;
   reasons: Record<string, number>;
@@ -101,6 +106,7 @@ export interface GlobalPersonRefugoItem {
   involvedInCriticalVehicles: boolean;
   criticalPlatesCount: number;
   criticalRefugoQty: number;
+  records: VehicleTripRefugoDetail[];
 }
 
 export interface MotiveRankItem {
@@ -128,6 +134,29 @@ export interface BlitzPlateRankItem {
   refugoRatePct: number;
 }
 
+export interface MapRefugoRankItem {
+  routeMap: string;
+  date: string;
+  plate: string;
+  driverName: string;
+  helperName: string;
+  totalRefugoQty: number;
+  pointedRefugoQty: number;
+  assetShortageQty: number;
+  totalAssetsChecked: number;
+  refugoRatePct: number | null;
+  topMotive: string;
+  isBlitz: boolean;
+}
+
+export interface BlitzPendingRouteItem {
+  routeMap: string;
+  plate: string;
+  date: string;
+  driverName: string;
+  status: string;
+}
+
 export interface RefugoAnalyticsSummary {
   totalRefugos: number;
   pointedRefugos: number;
@@ -138,11 +167,18 @@ export interface RefugoAnalyticsSummary {
   measuredRefugos: number;
   measuredPointedRefugos: number;
   totalMeasuredVolume: number;
+  eligibleMeasuredCount: number;
   globalRefugoIndexPct: number;
   globalPointedOnlyIndexPct: number;
+  globalWeightedIndexPct: number;
+  blitzRgbRefugos: number;
+  blitzRgbVolume: number;
+  blitzRgbIndexPct: number;
   totalAuditsAnalysed: number;
   auditsWithRefugoCount: number;
   blitzCount: number;
+  blitzDrawnCount: number;
+  blitzPendingRoutes: BlitzPendingRouteItem[];
   blitzBoxesChecked: number;
   blitzAvariasFound: number;
   vehiclesWithRefugoCount: number;
@@ -152,6 +188,8 @@ export interface RefugoAnalyticsSummary {
   criticalVehiclePlates: Set<string>;
   driverRanking: GlobalPersonRefugoItem[];
   helperRanking: GlobalPersonRefugoItem[];
+  mapRanking: MapRefugoRankItem[];
+  mapCollabRanking: GlobalPersonRefugoItem[];
   motiveRanking: MotiveRankItem[];
   assetRanking: AssetRefugoRankItem[];
   blitzPlateRanking: BlitzPlateRankItem[];
@@ -218,6 +256,17 @@ function isCrateAsset(assetId?: string, assetName?: string): boolean {
   return ['899599', '188005', '863059'].includes(code) || upperName.includes('GARRAFEIRA');
 }
 
+export function isRgbAsset(assetId?: string, assetName?: string): boolean {
+  const code = getAssetCode(assetId || '', assetName || '');
+  const upper = (assetName || '').toUpperCase();
+  const rgbCodes = ['786238', '27983', '188006', '198214'];
+  if (rgbCodes.includes(code)) return true;
+  if (upper.includes('GARRAFA') && !upper.includes('GARRAFEIRA') && !upper.includes('PALETE') && !upper.includes('CHAPATEX')) {
+    return true;
+  }
+  return false;
+}
+
 export interface AuditAssetShortageItem {
   assetId: string;
   assetName: string;
@@ -231,16 +280,13 @@ export function computeAuditAssetShortages(audit: AuditSession): {
   crateShortageQty: number;
   shortageItems: AuditAssetShortageItem[];
 } {
-  const isFiscallySettled = Boolean(
-    audit.status === 'finalizado_ok' ||
-    audit.status === 'finalizado_divergente' ||
-    (audit.status as string) === 'fechado' ||
-    audit.status === 'recontagem_finalizada' ||
+  const hasFiscalEvaluation = Boolean(
+    audit.status !== 'em_aberto' ||
     audit.baixaConcluida ||
     audit.pdfDownloaded
   );
 
-  if (!isFiscallySettled) {
+  if (!hasFiscalEvaluation) {
     return { shortageQty: 0, bottleShortageQty: 0, crateShortageQty: 0, shortageItems: [] };
   }
 
@@ -282,22 +328,35 @@ export function computeAuditAssetShortages(audit: AuditSession): {
   return { shortageQty, bottleShortageQty, crateShortageQty, shortageItems };
 }
 
-function computeAuditAssetVolume(
+function getCrateBottleMultiplier(assetId?: string, assetName?: string): number {
+  const code = getAssetCode(assetId || '', assetName || '');
+  const upperName = (assetName || '').toUpperCase();
+  if (code === '188005' || upperName.includes('1L')) return 12;
+  if (code === '863059' || upperName.includes('300')) return 23;
+  return 24;
+}
+
+interface AuditVolumeMetrics {
+  measuredVolume: number;
+  rgbVolume: number;
+}
+
+function computeAuditAssetVolumeMetrics(
   audit: AuditSession,
-  hasBottlePointedRefugos: boolean,
+  hasBottleActivity: boolean,
+  hasCrateActivity: boolean,
   isAuditBlitz: boolean
-): number {
-  const isFiscallySettled = Boolean(
-    audit.status === 'finalizado_ok' ||
-    audit.status === 'finalizado_divergente' ||
-    (audit.status as string) === 'fechado' ||
-    audit.status === 'recontagem_finalizada' ||
+): AuditVolumeMetrics {
+  const hasFiscalEvaluation = Boolean(
+    audit.status !== 'em_aberto' ||
     audit.baixaConcluida ||
     audit.pdfDownloaded
   );
 
   let bottleUnits = 0;
+  let rgbBottleUnits = 0;
   let crateUnits = 0;
+  let crateBottleEquivalent = 0;
 
   (audit.assets || []).forEach(asset => {
     if (!asset) return;
@@ -305,8 +364,10 @@ function computeAuditAssetVolume(
       return;
     }
     const phys = Math.max(0, (asset.rePhysicalQty !== undefined ? asset.rePhysicalQty : asset.physicalQty) || 0);
-    const fisc = (isFiscallySettled && asset.fiscalQty !== undefined && asset.fiscalQty !== null)
-      ? Math.max(0, Number(asset.fiscalQty) || 0)
+    const comodato = Math.max(0, Number(asset.comodatoQty) || 0);
+    const recolha = Math.max(0, Number(asset.recolhaQty) || 0);
+    const fisc = (hasFiscalEvaluation && asset.fiscalQty !== undefined && asset.fiscalQty !== null)
+      ? Math.max(0, (Number(asset.fiscalQty) || 0) - comodato + recolha)
       : 0;
 
     // Volume base = max between physical returned and fiscal expected so 100% shortages still have denominator > 0
@@ -315,25 +376,46 @@ function computeAuditAssetVolume(
 
     if (isCrateAsset(asset.assetId, asset.assetName)) {
       crateUnits += qty;
+      crateBottleEquivalent += qty * getCrateBottleMultiplier(asset.assetId, asset.assetName);
     } else {
       bottleUnits += qty;
+      if (isRgbAsset(asset.assetId, asset.assetName)) {
+        rgbBottleUnits += qty;
+      }
     }
   });
 
+  const rgbVolume = rgbBottleUnits > 0
+    ? rgbBottleUnits
+    : (crateBottleEquivalent > 0 ? crateBottleEquivalent : ((audit.blitzBoxesChecked || 0) * 24));
+
   if (bottleUnits > 0) {
-    return bottleUnits + crateUnits;
+    // Only add crateUnits if crates themselves had refugo/shortage; otherwise avoid mixing container counts with bottle units
+    return {
+      measuredVolume: bottleUnits + (hasCrateActivity ? crateUnits : 0),
+      rgbVolume
+    };
   }
   if (crateUnits > 0) {
-    // Only multiply crates by 24 when measuring bottle-level refugos/blitz without bottle asset counts
-    if (hasBottlePointedRefugos || isAuditBlitz) {
-      return crateUnits * 24;
+    if (hasBottleActivity || (isAuditBlitz && !hasCrateActivity)) {
+      return {
+        measuredVolume: crateBottleEquivalent,
+        rgbVolume
+      };
     }
-    return crateUnits;
+    return {
+      measuredVolume: crateUnits,
+      rgbVolume
+    };
   }
   if ((audit.blitzBoxesChecked || 0) > 0) {
-    return (audit.blitzBoxesChecked || 0) * 24;
+    const blitzVol = (audit.blitzBoxesChecked || 0) * 24;
+    return {
+      measuredVolume: blitzVol,
+      rgbVolume: blitzVol
+    };
   }
-  return 0;
+  return { measuredVolume: 0, rgbVolume: 0 };
 }
 
 export function computeRefugoAnalytics({
@@ -569,6 +651,11 @@ export function computeRefugoAnalytics({
   const assetMap: Record<string, { assetId: string; assetName: string; totalQty: number; pointedQty: number; shortageQty: number; reasons: Record<string, number> }> = {};
   const blitzPlateMap: Record<string, BlitzPlateRankItem> = {};
 
+  interface InternalPersonOnVehicleAccum extends PersonRefugoOnVehicle {
+    ratePctSum: number;
+    ratePctCount: number;
+  }
+
   interface InternalVehicleAccum {
     plate: string;
     totalRefugoQty: number;
@@ -578,13 +665,15 @@ export function computeRefugoAnalytics({
     blitzRefugoQty: number;
     measuredRefugoQty: number;
     measuredVolume: number;
+    ratePctSum: number;
+    ratePctCount: number;
     totalTrips: number;
     tripsWithRefugo: number;
     blitzTrips: number;
     blitzBoxesChecked: number;
     reasons: Record<string, number>;
-    driversMap: Record<string, PersonRefugoOnVehicle>;
-    helpersMap: Record<string, PersonRefugoOnVehicle>;
+    driversMap: Record<string, InternalPersonOnVehicleAccum>;
+    helpersMap: Record<string, InternalPersonOnVehicleAccum>;
     records: VehicleTripRefugoDetail[];
   }
 
@@ -598,10 +687,15 @@ export function computeRefugoAnalytics({
     assetShortageQty: number;
     measuredRefugoQty: number;
     measuredVolume: number;
+    ratePctSum: number;
+    ratePctCount: number;
     totalTrips: number;
     tripsWithRefugo: number;
+    blitzTrips: number;
+    blitzRefugoQty: number;
     platesMap: Record<string, number>;
     reasons: Record<string, number>;
+    records: VehicleTripRefugoDetail[];
   }
 
   const vehicleMap: Record<string, InternalVehicleAccum> = {};
@@ -617,6 +711,13 @@ export function computeRefugoAnalytics({
   let measuredRefugos = 0;
   let measuredPointedRefugos = 0;
   let totalMeasuredVolume = 0;
+  let globalRatePctSum = 0;
+  let globalPointedRatePctSum = 0;
+  let eligibleMeasuredCount = 0;
+  let blitzRgbRefugos = 0;
+  let blitzRgbVolume = 0;
+  let blitzRgbRateSum = 0;
+  let blitzRgbRateCount = 0;
   let totalAuditsAnalysed = 0;
   let auditsWithRefugoCount = 0;
   let blitzCount = 0;
@@ -624,7 +725,13 @@ export function computeRefugoAnalytics({
   let blitzAvariasFound = 0;
 
   const filteredAuditsWithRefugos: AuditSession[] = [];
+  const mapRankingAccum: MapRefugoRankItem[] = [];
   const auditCoveredDatePlateKeys = new Set<string>();
+  const auditCoveredDateMapKeys = new Set<string>();
+  const cleanAuditVolumeByDateMap = new Map<string, number>();
+  const cleanAuditVolumeByDatePlate = new Map<string, number>();
+  const executedBlitzDateMapKeys = new Set<string>();
+  const executedBlitzDatePlateKeys = new Set<string>();
 
   const ensureVehicle = (plate: string): InternalVehicleAccum => {
     if (!vehicleMap[plate]) {
@@ -637,6 +744,8 @@ export function computeRefugoAnalytics({
         blitzRefugoQty: 0,
         measuredRefugoQty: 0,
         measuredVolume: 0,
+        ratePctSum: 0,
+        ratePctCount: 0,
         totalTrips: 0,
         tripsWithRefugo: 0,
         blitzTrips: 0,
@@ -666,20 +775,25 @@ export function computeRefugoAnalytics({
         assetShortageQty: 0,
         measuredRefugoQty: 0,
         measuredVolume: 0,
+        ratePctSum: 0,
+        ratePctCount: 0,
         totalTrips: 0,
         tripsWithRefugo: 0,
+        blitzTrips: 0,
+        blitzRefugoQty: 0,
         platesMap: {},
-        reasons: {}
+        reasons: {},
+        records: []
       };
     }
     return targetMap[person.key];
   };
 
   const ensurePersonOnVehicle = (
-    targetMap: Record<string, PersonRefugoOnVehicle>,
+    targetMap: Record<string, InternalPersonOnVehicleAccum>,
     person: { key: string; id: string; name: string },
     role: 'MOTORISTA' | 'AJUDANTE'
-  ): PersonRefugoOnVehicle => {
+  ): InternalPersonOnVehicleAccum => {
     if (!targetMap[person.key]) {
       targetMap[person.key] = {
         key: person.key,
@@ -691,6 +805,8 @@ export function computeRefugoAnalytics({
         assetShortageQty: 0,
         measuredRefugoQty: 0,
         measuredVolume: 0,
+        ratePctSum: 0,
+        ratePctCount: 0,
         refugoRatePct: null,
         shareInVehiclePct: 0,
         tripsCount: 0,
@@ -701,8 +817,99 @@ export function computeRefugoAnalytics({
     return targetMap[person.key];
   };
 
-  // Process all audits
-  (audits || []).forEach(audit => {
+  // Deduplicate audits to guarantee zero double-counting:
+  // 1) Deduplicate by audit.id
+  // 2) Deduplicate multiple copies of the same (effectiveDate, normalizeMapCode(routeMap)) (e.g. closedDuplicateAudits)
+  const scoreAuditCompleteness = (a: AuditSession): number => {
+    let score = 0;
+    const isFinalized = a.status === 'finalizado_ok' || a.status === 'finalizado_divergente' || a.baixaConcluida || a.pdfDownloaded;
+    if (isFinalized && (a.auxiliarId || (a.history || []).some(h => (h.action || '').includes('Baixa Concluída')))) {
+      score += 1000;
+    } else if (isFinalized) {
+      score += 500;
+    } else if (a.status === 'recontagem_finalizada') {
+      score += 400;
+    } else if (a.status === 'conferido_fisico') {
+      score += 300;
+    } else if (a.status === 'reconferencia') {
+      score += 200;
+    }
+    if (a.blitzBoxesChecked !== undefined) score += 100;
+    if ((a.refugos || []).some(r => (Number(r.qty) || 0) > 0)) score += 80;
+    if ((a.assets || []).some(as => (as.physicalQty || 0) > 0 || (as.fiscalQty || 0) > 0 || (as.rePhysicalQty || 0) > 0)) score += 50;
+    return score;
+  };
+
+  const getAuditTs = (a: AuditSession): string =>
+    a.updatedAt || a.closedAt || a.endTime || a.startTime || '';
+
+  const auditsByIdMap = new Map<string, AuditSession>();
+  (audits || []).forEach(a => {
+    if (!a) return;
+    const key = a.id || `anon_${a.routeMap}_${getAuditEffectiveDate(a)}_${a.startTime || ''}`;
+    const existing = auditsByIdMap.get(key);
+    if (!existing) {
+      auditsByIdMap.set(key, a);
+    } else {
+      const sNew = scoreAuditCompleteness(a);
+      const sOld = scoreAuditCompleteness(existing);
+      if (sNew > sOld || (sNew === sOld && getAuditTs(a) > getAuditTs(existing))) {
+        auditsByIdMap.set(key, a);
+      }
+    }
+  });
+
+  const auditsByDateMap = new Map<string, AuditSession>();
+  const standaloneNoMapKeyAudits: AuditSession[] = [];
+  auditsByIdMap.forEach(a => {
+    const effDate = getAuditEffectiveDate(a);
+    const normMap = normalizeMapCode(a.routeMap || '').toUpperCase();
+    if (!effDate || !normMap || normMap === 'N/A') {
+      standaloneNoMapKeyAudits.push(a);
+      return;
+    }
+    const key = `${effDate}|${normMap}`;
+    const existing = auditsByDateMap.get(key);
+    if (!existing) {
+      auditsByDateMap.set(key, a);
+    } else {
+      const sNew = scoreAuditCompleteness(a);
+      const sOld = scoreAuditCompleteness(existing);
+      if (sNew > sOld || (sNew === sOld && getAuditTs(a) > getAuditTs(existing))) {
+        auditsByDateMap.set(key, a);
+      }
+    }
+  });
+
+  // Also exclude empty closed-duplicate shells covered by a unifiedMaps audit on the same date
+  const unifiedCoveredKeys = new Set<string>();
+  auditsByDateMap.forEach(a => {
+    if (a.unifiedMaps && a.unifiedMaps.length > 1) {
+      const effDate = getAuditEffectiveDate(a);
+      if (effDate) {
+        a.unifiedMaps.forEach(um => {
+          const normUm = normalizeMapCode(um).toUpperCase();
+          if (normUm) unifiedCoveredKeys.add(`${effDate}|${normUm}`);
+        });
+      }
+    }
+  });
+
+  const deduplicatedAudits: AuditSession[] = [];
+  auditsByDateMap.forEach((a, key) => {
+    const hasOwnUnified = Boolean(a.unifiedMaps && a.unifiedMaps.length > 1);
+    if (!hasOwnUnified && unifiedCoveredKeys.has(key)) {
+      const hasOwnData = (a.refugos || []).some(r => (Number(r.qty) || 0) > 0) ||
+        a.blitzBoxesChecked !== undefined ||
+        (a.assets || []).some(as => (as.physicalQty || 0) > 0 || (as.fiscalQty || 0) > 0 || (as.rePhysicalQty || 0) > 0);
+      if (!hasOwnData) return;
+    }
+    deduplicatedAudits.push(a);
+  });
+  standaloneNoMapKeyAudits.forEach(a => deduplicatedAudits.push(a));
+
+  // Process all deduplicated audits
+  deduplicatedAudits.forEach(audit => {
     if (!audit) return;
 
     const matchedRoute = resolveRouteForAudit(audit);
@@ -711,29 +918,15 @@ export function computeRefugoAnalytics({
     if (startDate && (!effectiveDate || effectiveDate < startDate)) return;
     if (endDate && (!effectiveDate || effectiveDate > endDate)) return;
 
+    const isRouteOrAuditPernoite = Boolean(audit.isPernoite || matchedRoute?.isPernoite);
     const isAuditBlitz = Boolean(
-      audit.isBlitz ||
       audit.blitzBoxesChecked !== undefined ||
-      matchedRoute?.isBlitz
+      (!isRouteOrAuditPernoite && (audit.isBlitz || matchedRoute?.isBlitz))
     );
     const isAuditEstimated = Boolean(audit.isEstimated);
 
     const shortageStats = computeAuditAssetShortages(audit);
     const auditShortageQty = shortageStats.shortageQty;
-
-    if (origin === 'blitz' && !isAuditBlitz) return;
-    if (origin === 'estimado' && !isAuditEstimated) return;
-    if (origin === 'real' && isAuditEstimated) return;
-    if (origin === 'faltas' && auditShortageQty <= 0) return;
-
-    const plateUpper = (audit.plate || matchedRoute?.plate || 'SEM PLACA').trim().toUpperCase();
-    const driverInfo = resolveDriver(audit, matchedRoute);
-    const helperInfo = resolveHelper(audit, matchedRoute, plateUpper, effectiveDate);
-
-    if (searchLower) {
-      const hay = `${plateUpper} ${audit.routeMap || ''} ${driverInfo.name} ${driverInfo.id} ${driverInfo.rawLabel || ''} ${helperInfo.name} ${helperInfo.id}`.toLowerCase();
-      if (!hay.includes(searchLower)) return;
-    }
 
     const routineItems = Array.isArray(audit.refugos) ? audit.refugos.filter(r => (Number(r.qty) || 0) > 0) : [];
     const routineQty = routineItems.reduce((sum, r) => sum + (Number(r.qty) || 0), 0);
@@ -744,11 +937,77 @@ export function computeRefugoAnalytics({
     // Combined refugo qty = apontamentos de refugo + faltas de ativos de giro
     const effectiveAuditRefugoQty = pointedAuditQty + auditShortageQty;
 
-    const hasBottlePointedRefugos = routineItems.some(r => !isCrateAsset(r.assetId, r.assetName)) || blitzRecordedAvarias > 0;
-    const measuredVolume = computeAuditAssetVolume(audit, hasBottlePointedRefugos, isAuditBlitz);
+    const hasBottleActivity =
+      shortageStats.bottleShortageQty > 0 ||
+      routineItems.some(r => !isCrateAsset(r.assetId, r.assetName)) ||
+      blitzRecordedAvarias > 0;
+    const hasCrateActivity =
+      shortageStats.crateShortageQty > 0 ||
+      routineItems.some(r => isCrateAsset(r.assetId, r.assetName));
 
-    if (effectiveDate && plateUpper && pointedAuditQty > 0) {
+    const volMetrics = computeAuditAssetVolumeMetrics(
+      audit,
+      hasBottleActivity,
+      hasCrateActivity,
+      isAuditBlitz
+    );
+    const measuredVolume = volMetrics.measuredVolume;
+
+    // Skip empty unstarted em_aberto shells that haven't counted anything or pointed any refugos yet
+    if (audit.status === 'em_aberto' && effectiveAuditRefugoQty === 0 && measuredVolume === 0 && audit.blitzBoxesChecked === undefined) {
+      return;
+    }
+
+    if (origin === 'blitz' && !isAuditBlitz) return;
+    if (origin === 'estimado' && !isAuditEstimated) return;
+    if (origin === 'real' && isAuditEstimated) return;
+    if (origin === 'faltas' && auditShortageQty <= 0) return;
+
+    const plateUpper = (audit.plate || matchedRoute?.plate || 'SEM PLACA').trim().toUpperCase();
+    const normAuditMap = normalizeMapCode(audit.routeMap || '').toUpperCase();
+    const driverInfo = resolveDriver(audit, matchedRoute);
+    const helperInfo = resolveHelper(audit, matchedRoute, plateUpper, effectiveDate);
+
+    if (searchLower) {
+      const hay = `${plateUpper} ${audit.routeMap || ''} ${driverInfo.name} ${driverInfo.id} ${driverInfo.rawLabel || ''} ${helperInfo.name} ${helperInfo.id}`.toLowerCase();
+      if (!hay.includes(searchLower)) return;
+    }
+
+    if (effectiveDate && plateUpper && (pointedAuditQty > 0 || audit.blitzBoxesChecked !== undefined)) {
       auditCoveredDatePlateKeys.add(`${effectiveDate}|${plateUpper}`);
+    }
+    if (effectiveDate && normAuditMap && (pointedAuditQty > 0 || audit.blitzBoxesChecked !== undefined)) {
+      auditCoveredDateMapKeys.add(`${effectiveDate}|${normAuditMap}`);
+      (audit.unifiedMaps || []).forEach(um => {
+        const nUm = normalizeMapCode(um).toUpperCase();
+        if (nUm) auditCoveredDateMapKeys.add(`${effectiveDate}|${nUm}`);
+      });
+    }
+
+    // ONLY conferences drawn in Blitz OR with pointed refugo/asset shortage enter the % Refugo metric
+    const hasFinishedOrActivePointing = Boolean(
+      audit.status !== 'em_aberto' ||
+      effectiveAuditRefugoQty > 0 ||
+      audit.blitzBoxesChecked !== undefined
+    );
+    const isEligibleForRefugoRate = Boolean(
+      hasFinishedOrActivePointing && (isAuditBlitz || effectiveAuditRefugoQty > 0)
+    );
+    const tripRatePct = (isEligibleForRefugoRate && measuredVolume > 0)
+      ? Math.min(100, (effectiveAuditRefugoQty / measuredVolume) * 100)
+      : null;
+    const tripPointedRatePct = (isEligibleForRefugoRate && measuredVolume > 0)
+      ? Math.min(100, (pointedAuditQty / measuredVolume) * 100)
+      : null;
+
+    // Save clean non-eligible audit volumes to enrich standalone Liga DPO entries if needed
+    if (!isEligibleForRefugoRate && measuredVolume > 0 && audit.status !== 'em_aberto') {
+      if (effectiveDate && normAuditMap && !cleanAuditVolumeByDateMap.has(`${effectiveDate}|${normAuditMap}`)) {
+        cleanAuditVolumeByDateMap.set(`${effectiveDate}|${normAuditMap}`, measuredVolume);
+      }
+      if (effectiveDate && plateUpper && plateUpper !== 'SEM PLACA' && !cleanAuditVolumeByDatePlate.has(`${effectiveDate}|${plateUpper}`)) {
+        cleanAuditVolumeByDatePlate.set(`${effectiveDate}|${plateUpper}`, measuredVolume);
+      }
     }
 
     totalAuditsAnalysed += 1;
@@ -769,20 +1028,50 @@ export function computeRefugoAnalytics({
       routineRealRefugos += pointedAuditQty;
     }
 
-    if (measuredVolume > 0) {
+    if (isEligibleForRefugoRate && measuredVolume > 0 && tripRatePct !== null && tripPointedRatePct !== null) {
       totalMeasuredVolume += measuredVolume;
       measuredRefugos += effectiveAuditRefugoQty;
       measuredPointedRefugos += pointedAuditQty;
+      globalRatePctSum += tripRatePct;
+      globalPointedRatePctSum += tripPointedRatePct;
+      eligibleMeasuredCount += 1;
     }
 
-    // Track Blitz statistics (include completed blitz audits even if blitzBoxesChecked was filled or isBlitz set on finalized)
+    // Track Blitz statistics (only executed Blitzes enter blitzCount & blitzPlateMap)
     const isCompletedAudit = audit.status !== 'em_aberto' && audit.status !== 'reconferencia';
-    if (audit.blitzBoxesChecked !== undefined || (isAuditBlitz && isCompletedAudit && pointedAuditQty > 0)) {
+    const isBlitzExecuted = Boolean(
+      audit.blitzBoxesChecked !== undefined ||
+      (isAuditBlitz && isCompletedAudit && pointedAuditQty > 0)
+    );
+    if (isBlitzExecuted) {
       const boxes = audit.blitzBoxesChecked ?? 0;
       const avarias = Math.max(blitzRecordedAvarias, isAuditBlitz ? routineQty : 0);
       blitzCount += 1;
       blitzBoxesChecked += boxes;
       blitzAvariasFound += avarias;
+
+      if (effectiveDate && normAuditMap) {
+        executedBlitzDateMapKeys.add(`${effectiveDate}|${normAuditMap}`);
+        (audit.unifiedMaps || []).forEach(um => {
+          const nUm = normalizeMapCode(um).toUpperCase();
+          if (nUm) executedBlitzDateMapKeys.add(`${effectiveDate}|${nUm}`);
+        });
+      }
+      if (effectiveDate && plateUpper && plateUpper !== 'SEM PLACA') {
+        executedBlitzDatePlateKeys.add(`${effectiveDate}|${plateUpper}`);
+      }
+
+      if (volMetrics.rgbVolume > 0) {
+        const rgbPointedQty = routineItems.length > 0
+          ? routineItems
+              .filter(r => isRgbAsset(r.assetId, r.assetName))
+              .reduce((s, r) => s + (Number(r.qty) || 0), 0)
+          : blitzRecordedAvarias;
+        blitzRgbRefugos += rgbPointedQty;
+        blitzRgbVolume += volMetrics.rgbVolume;
+        blitzRgbRateSum += Math.min(100, (rgbPointedQty / volMetrics.rgbVolume) * 100);
+        blitzRgbRateCount += 1;
+      }
 
       if (!blitzPlateMap[plateUpper]) {
         blitzPlateMap[plateUpper] = {
@@ -841,11 +1130,16 @@ export function computeRefugoAnalytics({
       });
     }
 
-    // Aggregate per Vehicle
+    // Aggregate per Vehicle (only eligible Blitz or refugo/shortage conferences add measuredVolume & rate)
     const veh = ensureVehicle(plateUpper);
     veh.totalTrips += 1;
-    veh.measuredVolume += measuredVolume;
-    if (isAuditBlitz) {
+    if (isEligibleForRefugoRate && measuredVolume > 0 && tripRatePct !== null) {
+      veh.measuredVolume += measuredVolume;
+      veh.measuredRefugoQty += effectiveAuditRefugoQty;
+      veh.ratePctSum += tripRatePct;
+      veh.ratePctCount += 1;
+    }
+    if (isBlitzExecuted) {
       veh.blitzTrips += 1;
       veh.blitzBoxesChecked += audit.blitzBoxesChecked || 0;
     }
@@ -856,7 +1150,6 @@ export function computeRefugoAnalytics({
       veh.assetShortageQty += auditShortageQty;
       if (isAuditBlitz) veh.blitzRefugoQty += pointedAuditQty;
       else veh.routineRefugoQty += pointedAuditQty;
-      if (measuredVolume > 0) veh.measuredRefugoQty += effectiveAuditRefugoQty;
       Object.entries(tripMotives).forEach(([m, q]) => {
         veh.reasons[m] = (veh.reasons[m] || 0) + q;
       });
@@ -865,24 +1158,34 @@ export function computeRefugoAnalytics({
     // Driver on this Vehicle & Global Driver
     const drvVeh = ensurePersonOnVehicle(veh.driversMap, driverInfo, 'MOTORISTA');
     drvVeh.tripsCount += 1;
-    drvVeh.measuredVolume += measuredVolume;
+    if (isEligibleForRefugoRate && measuredVolume > 0 && tripRatePct !== null) {
+      drvVeh.measuredVolume += measuredVolume;
+      drvVeh.measuredRefugoQty += effectiveAuditRefugoQty;
+      drvVeh.ratePctSum += tripRatePct;
+      drvVeh.ratePctCount += 1;
+    }
     if (effectiveAuditRefugoQty > 0) {
       drvVeh.tripsWithRefugo += 1;
       drvVeh.refugoQty += effectiveAuditRefugoQty;
       drvVeh.pointedRefugoQty += pointedAuditQty;
       drvVeh.assetShortageQty += auditShortageQty;
-      if (measuredVolume > 0) drvVeh.measuredRefugoQty += effectiveAuditRefugoQty;
     }
 
     const drvGlobal = ensurePersonGlobal(driverGlobalMap, driverInfo, 'MOTORISTA');
     drvGlobal.totalTrips += 1;
-    drvGlobal.measuredVolume += measuredVolume;
+    if (isEligibleForRefugoRate && measuredVolume > 0 && tripRatePct !== null) {
+      drvGlobal.measuredVolume += measuredVolume;
+      drvGlobal.measuredRefugoQty += effectiveAuditRefugoQty;
+      drvGlobal.ratePctSum += tripRatePct;
+      drvGlobal.ratePctCount += 1;
+    }
+    if (isBlitzExecuted) drvGlobal.blitzTrips += 1;
     if (effectiveAuditRefugoQty > 0) {
       drvGlobal.tripsWithRefugo += 1;
       drvGlobal.totalRefugoQty += effectiveAuditRefugoQty;
       drvGlobal.pointedRefugoQty += pointedAuditQty;
       drvGlobal.assetShortageQty += auditShortageQty;
-      if (measuredVolume > 0) drvGlobal.measuredRefugoQty += effectiveAuditRefugoQty;
+      if (isAuditBlitz) drvGlobal.blitzRefugoQty += pointedAuditQty;
       drvGlobal.platesMap[plateUpper] = (drvGlobal.platesMap[plateUpper] || 0) + effectiveAuditRefugoQty;
       Object.entries(tripMotives).forEach(([m, q]) => {
         drvGlobal.reasons[m] = (drvGlobal.reasons[m] || 0) + q;
@@ -890,27 +1193,39 @@ export function computeRefugoAnalytics({
     }
 
     // Helper on this Vehicle & Global Helper (only real identified helpers enter helper rankings)
+    let hlpGlobalRef: InternalPersonAccum | null = null;
     if (helperInfo.hasHelper) {
       const hlpVeh = ensurePersonOnVehicle(veh.helpersMap, helperInfo, 'AJUDANTE');
       hlpVeh.tripsCount += 1;
-      hlpVeh.measuredVolume += measuredVolume;
+      if (isEligibleForRefugoRate && measuredVolume > 0 && tripRatePct !== null) {
+        hlpVeh.measuredVolume += measuredVolume;
+        hlpVeh.measuredRefugoQty += effectiveAuditRefugoQty;
+        hlpVeh.ratePctSum += tripRatePct;
+        hlpVeh.ratePctCount += 1;
+      }
       if (effectiveAuditRefugoQty > 0) {
         hlpVeh.tripsWithRefugo += 1;
         hlpVeh.refugoQty += effectiveAuditRefugoQty;
         hlpVeh.pointedRefugoQty += pointedAuditQty;
         hlpVeh.assetShortageQty += auditShortageQty;
-        if (measuredVolume > 0) hlpVeh.measuredRefugoQty += effectiveAuditRefugoQty;
       }
 
       const hlpGlobal = ensurePersonGlobal(helperGlobalMap, helperInfo, 'AJUDANTE');
+      hlpGlobalRef = hlpGlobal;
       hlpGlobal.totalTrips += 1;
-      hlpGlobal.measuredVolume += measuredVolume;
+      if (isEligibleForRefugoRate && measuredVolume > 0 && tripRatePct !== null) {
+        hlpGlobal.measuredVolume += measuredVolume;
+        hlpGlobal.measuredRefugoQty += effectiveAuditRefugoQty;
+        hlpGlobal.ratePctSum += tripRatePct;
+        hlpGlobal.ratePctCount += 1;
+      }
+      if (isBlitzExecuted) hlpGlobal.blitzTrips += 1;
       if (effectiveAuditRefugoQty > 0) {
         hlpGlobal.tripsWithRefugo += 1;
         hlpGlobal.totalRefugoQty += effectiveAuditRefugoQty;
         hlpGlobal.pointedRefugoQty += pointedAuditQty;
         hlpGlobal.assetShortageQty += auditShortageQty;
-        if (measuredVolume > 0) hlpGlobal.measuredRefugoQty += effectiveAuditRefugoQty;
+        if (isAuditBlitz) hlpGlobal.blitzRefugoQty += pointedAuditQty;
         hlpGlobal.platesMap[plateUpper] = (hlpGlobal.platesMap[plateUpper] || 0) + effectiveAuditRefugoQty;
         Object.entries(tripMotives).forEach(([m, q]) => {
           hlpGlobal.reasons[m] = (hlpGlobal.reasons[m] || 0) + q;
@@ -918,37 +1233,63 @@ export function computeRefugoAnalytics({
       }
     }
 
-    if (effectiveAuditRefugoQty > 0 || isAuditBlitz) {
+    const displayDriverName = driverInfo.isRegistered
+      ? driverInfo.name
+      : (driverInfo.rawLabel && driverInfo.rawLabel !== 'DIARISTA' ? `DIARISTA (${driverInfo.rawLabel})` : 'DIARISTA');
+
+    const topMotiveForMap = Object.entries(tripMotives).sort((a, b) => b[1] - a[1])[0];
+
+    if (effectiveAuditRefugoQty > 0 || isBlitzExecuted || isEligibleForRefugoRate) {
+      mapRankingAccum.push({
+        routeMap: audit.routeMap || 'N/A',
+        date: effectiveDate,
+        plate: plateUpper,
+        driverName: displayDriverName,
+        helperName: helperInfo.name,
+        totalRefugoQty: effectiveAuditRefugoQty,
+        pointedRefugoQty: pointedAuditQty,
+        assetShortageQty: auditShortageQty,
+        totalAssetsChecked: isEligibleForRefugoRate ? measuredVolume : 0,
+        refugoRatePct: tripRatePct,
+        topMotive: topMotiveForMap ? topMotiveForMap[0] : (auditShortageQty > 0 ? 'FALTA DE ATIVO DE GIRO' : '-'),
+        isBlitz: isAuditBlitz
+      });
+    }
+
+    if (effectiveAuditRefugoQty > 0 || isBlitzExecuted || isEligibleForRefugoRate) {
       const motivesSummary = Object.entries(tripMotives)
         .sort((a, b) => b[1] - a[1])
         .map(([m, q]) => `${m} (${q})`)
         .join(', ');
 
-      veh.records.push({
+      const tripDetail: VehicleTripRefugoDetail = {
         id: audit.id,
         routeMap: audit.routeMap,
         date: effectiveDate,
         plate: plateUpper,
-        driverName: driverInfo.isRegistered
-          ? driverInfo.name
-          : (driverInfo.rawLabel && driverInfo.rawLabel !== 'DIARISTA' ? `DIARISTA (${driverInfo.rawLabel})` : 'DIARISTA'),
+        driverName: displayDriverName,
         driverId: driverInfo.id,
         helperName: helperInfo.name,
         helperId: helperInfo.id,
         refugoQty: effectiveAuditRefugoQty,
         pointedRefugoQty: pointedAuditQty,
         assetShortageQty: auditShortageQty,
-        measuredVolume,
-        refugoRatePct: measuredVolume > 0 ? Math.min(100, (effectiveAuditRefugoQty / measuredVolume) * 100) : null,
+        measuredVolume: isEligibleForRefugoRate ? measuredVolume : 0,
+        refugoRatePct: tripRatePct,
         isBlitz: isAuditBlitz,
+        isBlitzExecuted,
         isEstimated: isAuditEstimated,
         motivesSummary: motivesSummary || 'Sem detalhe de motivo',
         source: 'audit'
-      });
+      };
+
+      veh.records.push(tripDetail);
+      drvGlobal.records.push(tripDetail);
+      if (hlpGlobalRef) hlpGlobalRef.records.push(tripDetail);
     }
   });
 
-  // Also integrate standalone BlitzRefugoEntry records (recorded in Liga DPO) if not already covered by an audit on the same date+plate
+  // Also integrate standalone BlitzRefugoEntry records (recorded in Liga DPO) if not already covered by an audit on the same date+plate or date+map
   if (origin !== 'estimado' && origin !== 'real' && origin !== 'faltas') {
     (blitzEntries || []).forEach(entry => {
       if (!entry) return;
@@ -957,7 +1298,11 @@ export function computeRefugoAnalytics({
       if (endDate && (!entryDate || entryDate > endDate)) return;
 
       const plateUpper = (entry.plate || 'SEM PLACA').trim().toUpperCase();
+      const normEntryMap = entry.routeMap ? normalizeMapCode(entry.routeMap).toUpperCase() : '';
       if (entryDate && plateUpper && auditCoveredDatePlateKeys.has(`${entryDate}|${plateUpper}`)) {
+        return; // Already represented in audits
+      }
+      if (entryDate && normEntryMap && auditCoveredDateMapKeys.has(`${entryDate}|${normEntryMap}`)) {
         return; // Already represented in audits
       }
 
@@ -970,10 +1315,10 @@ export function computeRefugoAnalytics({
 
       const fakeAudit = {
         routeMap: entry.routeMap || 'BLITZ-DPO',
-        driverId: matchedRoute?.driverId || '',
-        tempDriverName: matchedRoute?.driverName,
-        helperId: matchedRoute?.helperId,
-        tempHelperName: matchedRoute?.helperName
+        driverId: entry.driverId || matchedRoute?.driverId || '',
+        tempDriverName: entry.driverName || matchedRoute?.driverName,
+        helperId: entry.helperId || matchedRoute?.helperId || '',
+        tempHelperName: entry.helperName || matchedRoute?.helperName
       } as AuditSession;
 
       const driverInfo = resolveDriver(fakeAudit, matchedRoute);
@@ -984,6 +1329,14 @@ export function computeRefugoAnalytics({
         if (!hay.includes(searchLower)) return;
       }
 
+      const entryMeasuredVolume =
+        (entryDate && normEntryMap ? cleanAuditVolumeByDateMap.get(`${entryDate}|${normEntryMap}`) : undefined) ||
+        (entryDate && plateUpper ? cleanAuditVolumeByDatePlate.get(`${entryDate}|${plateUpper}`) : undefined) ||
+        0;
+      const entryRatePct = entryMeasuredVolume > 0
+        ? Math.min(100, (itemsSum / entryMeasuredVolume) * 100)
+        : null;
+
       totalRefugos += itemsSum;
       pointedRefugos += itemsSum;
       blitzRefugos += itemsSum;
@@ -991,6 +1344,15 @@ export function computeRefugoAnalytics({
       blitzAvariasFound += itemsSum;
       auditsWithRefugoCount += 1;
       totalAuditsAnalysed += 1;
+
+      if (entryMeasuredVolume > 0 && entryRatePct !== null) {
+        totalMeasuredVolume += entryMeasuredVolume;
+        measuredRefugos += itemsSum;
+        measuredPointedRefugos += itemsSum;
+        globalRatePctSum += entryRatePct;
+        globalPointedRatePctSum += entryRatePct;
+        eligibleMeasuredCount += 1;
+      }
 
       if (!blitzPlateMap[plateUpper]) {
         blitzPlateMap[plateUpper] = {
@@ -1021,6 +1383,12 @@ export function computeRefugoAnalytics({
       veh.totalRefugoQty += itemsSum;
       veh.pointedRefugoQty += itemsSum;
       veh.blitzRefugoQty += itemsSum;
+      if (entryMeasuredVolume > 0 && entryRatePct !== null) {
+        veh.measuredVolume += entryMeasuredVolume;
+        veh.measuredRefugoQty += itemsSum;
+        veh.ratePctSum += entryRatePct;
+        veh.ratePctCount += 1;
+      }
       Object.entries(tripMotives).forEach(([m, q]) => {
         veh.reasons[m] = (veh.reasons[m] || 0) + q;
       });
@@ -1030,83 +1398,190 @@ export function computeRefugoAnalytics({
       drvVeh.tripsWithRefugo += 1;
       drvVeh.refugoQty += itemsSum;
       drvVeh.pointedRefugoQty += itemsSum;
+      if (entryMeasuredVolume > 0 && entryRatePct !== null) {
+        drvVeh.measuredVolume += entryMeasuredVolume;
+        drvVeh.measuredRefugoQty += itemsSum;
+        drvVeh.ratePctSum += entryRatePct;
+        drvVeh.ratePctCount += 1;
+      }
 
       const drvGlobal = ensurePersonGlobal(driverGlobalMap, driverInfo, 'MOTORISTA');
       drvGlobal.totalTrips += 1;
       drvGlobal.tripsWithRefugo += 1;
+      drvGlobal.blitzTrips += 1;
       drvGlobal.totalRefugoQty += itemsSum;
       drvGlobal.pointedRefugoQty += itemsSum;
+      drvGlobal.blitzRefugoQty += itemsSum;
+      if (entryMeasuredVolume > 0 && entryRatePct !== null) {
+        drvGlobal.measuredVolume += entryMeasuredVolume;
+        drvGlobal.measuredRefugoQty += itemsSum;
+        drvGlobal.ratePctSum += entryRatePct;
+        drvGlobal.ratePctCount += 1;
+      }
       drvGlobal.platesMap[plateUpper] = (drvGlobal.platesMap[plateUpper] || 0) + itemsSum;
       Object.entries(tripMotives).forEach(([m, q]) => {
         drvGlobal.reasons[m] = (drvGlobal.reasons[m] || 0) + q;
       });
 
+      let hlpGlobalBlitzRef: InternalPersonAccum | null = null;
       if (helperInfo.hasHelper) {
         const hlpVeh = ensurePersonOnVehicle(veh.helpersMap, helperInfo, 'AJUDANTE');
         hlpVeh.tripsCount += 1;
         hlpVeh.tripsWithRefugo += 1;
         hlpVeh.refugoQty += itemsSum;
         hlpVeh.pointedRefugoQty += itemsSum;
+        if (entryMeasuredVolume > 0 && entryRatePct !== null) {
+          hlpVeh.measuredVolume += entryMeasuredVolume;
+          hlpVeh.measuredRefugoQty += itemsSum;
+          hlpVeh.ratePctSum += entryRatePct;
+          hlpVeh.ratePctCount += 1;
+        }
 
         const hlpGlobal = ensurePersonGlobal(helperGlobalMap, helperInfo, 'AJUDANTE');
+        hlpGlobalBlitzRef = hlpGlobal;
         hlpGlobal.totalTrips += 1;
         hlpGlobal.tripsWithRefugo += 1;
+        hlpGlobal.blitzTrips += 1;
         hlpGlobal.totalRefugoQty += itemsSum;
         hlpGlobal.pointedRefugoQty += itemsSum;
+        hlpGlobal.blitzRefugoQty += itemsSum;
+        if (entryMeasuredVolume > 0 && entryRatePct !== null) {
+          hlpGlobal.measuredVolume += entryMeasuredVolume;
+          hlpGlobal.measuredRefugoQty += itemsSum;
+          hlpGlobal.ratePctSum += entryRatePct;
+          hlpGlobal.ratePctCount += 1;
+        }
         hlpGlobal.platesMap[plateUpper] = (hlpGlobal.platesMap[plateUpper] || 0) + itemsSum;
         Object.entries(tripMotives).forEach(([m, q]) => {
           hlpGlobal.reasons[m] = (hlpGlobal.reasons[m] || 0) + q;
         });
       }
 
-      veh.records.push({
+      if (entryDate && normEntryMap) executedBlitzDateMapKeys.add(`${entryDate}|${normEntryMap}`);
+      if (entryDate && plateUpper && plateUpper !== 'SEM PLACA') executedBlitzDatePlateKeys.add(`${entryDate}|${plateUpper}`);
+
+      const displayBlitzDriver = driverInfo.isRegistered
+        ? driverInfo.name
+        : (driverInfo.rawLabel && driverInfo.rawLabel !== 'DIARISTA' ? `DIARISTA (${driverInfo.rawLabel})` : 'DIARISTA');
+      const topBlitzMotive = Object.entries(tripMotives).sort((a, b) => b[1] - a[1])[0];
+
+      mapRankingAccum.push({
+        routeMap: entry.routeMap || 'BLITZ-DPO',
+        date: entryDate,
+        plate: plateUpper,
+        driverName: displayBlitzDriver,
+        helperName: helperInfo.name,
+        totalRefugoQty: itemsSum,
+        pointedRefugoQty: itemsSum,
+        assetShortageQty: 0,
+        totalAssetsChecked: entryMeasuredVolume,
+        refugoRatePct: entryRatePct,
+        topMotive: topBlitzMotive ? topBlitzMotive[0] : 'BLITZ DE REFUGO',
+        isBlitz: true
+      });
+
+      const blitzDetail: VehicleTripRefugoDetail = {
         id: entry.id,
         routeMap: entry.routeMap || 'BLITZ-DPO',
         date: entryDate,
         plate: plateUpper,
-        driverName: driverInfo.isRegistered
-          ? driverInfo.name
-          : (driverInfo.rawLabel && driverInfo.rawLabel !== 'DIARISTA' ? `DIARISTA (${driverInfo.rawLabel})` : 'DIARISTA'),
+        driverName: displayBlitzDriver,
         driverId: driverInfo.id,
         helperName: helperInfo.name,
         helperId: helperInfo.id,
         refugoQty: itemsSum,
         pointedRefugoQty: itemsSum,
         assetShortageQty: 0,
-        measuredVolume: 0,
-        refugoRatePct: null,
+        measuredVolume: entryMeasuredVolume,
+        refugoRatePct: entryRatePct,
         isBlitz: true,
+        isBlitzExecuted: true,
         isEstimated: false,
         motivesSummary: Object.entries(tripMotives).map(([m, q]) => `${m} (${q})`).join(', ') || 'Blitz DPO',
         source: 'liga_blitz'
-      });
+      };
+
+      veh.records.push(blitzDetail);
+      drvGlobal.records.push(blitzDetail);
+      if (hlpGlobalBlitzRef) hlpGlobalBlitzRef.records.push(blitzDetail);
     });
   }
 
+  // Evaluate Blitz Drawn vs Executed compliance (excluding routes marked as Pernoite)
+  let blitzDrawnCount = 0;
+  const blitzPendingRoutes: BlitzPendingRouteItem[] = [];
+  const pernoiteForecastKeys = new Set<string>();
+  (returnForecasts || []).forEach(f => {
+    if (f && f.tripStatus === 'pernoitam' && f.status !== 'no_patio') {
+      if (f.plate) pernoiteForecastKeys.add(f.plate.trim().toUpperCase());
+      if (f.routeMap) pernoiteForecastKeys.add(normalizeMapCode(f.routeMap).toUpperCase());
+    }
+  });
+
+  (importedRoutes || []).forEach(r => {
+    if (!r || !r.isBlitz) return;
+    const rPlate = (r.plate || '').trim().toUpperCase();
+    const rNormMap = normalizeMapCode(r.routeMap || '').toUpperCase();
+    const isRoutePernoite = Boolean(
+      r.isPernoite ||
+      (r.status !== 'fechado' && (pernoiteForecastKeys.has(rPlate) || pernoiteForecastKeys.has(rNormMap)))
+    );
+    if (isRoutePernoite) return;
+
+    const rDate = (r.routeDate || (r.importedAt ? r.importedAt.slice(0, 10) : '')).slice(0, 10);
+    if (startDate && (!rDate || rDate < startDate)) return;
+    if (endDate && (!rDate || rDate > endDate)) return;
+
+    if (searchLower) {
+      const hay = `${rPlate} ${r.routeMap || ''} ${r.driverName || ''}`.toLowerCase();
+      if (!hay.includes(searchLower)) return;
+    }
+
+    blitzDrawnCount += 1;
+    const wasExecuted = Boolean(
+      (rDate && rNormMap && executedBlitzDateMapKeys.has(`${rDate}|${rNormMap}`)) ||
+      (rDate && rPlate && executedBlitzDatePlateKeys.has(`${rDate}|${rPlate}`))
+    );
+    if (!wasExecuted) {
+      const regDrv = r.driverId ? regAnyByIdUpper.get(r.driverId.trim().toUpperCase()) : undefined;
+      blitzPendingRoutes.push({
+        routeMap: r.routeMap,
+        plate: rPlate || 'SEM PLACA',
+        date: rDate,
+        driverName: regDrv?.name || r.driverName || 'Não informado',
+        status: r.status
+      });
+    }
+  });
+
   // Finalize vehicle ranking list (vehicles with refugos, asset shortages, or blitz activity)
   const vehicleRanking: VehicleRefugoRankItem[] = Object.values(vehicleMap)
-    .filter(v => v.totalRefugoQty > 0 || v.blitzTrips > 0)
+    .filter(v => v.totalRefugoQty > 0 || v.blitzTrips > 0 || v.ratePctCount > 0)
     .map(v => {
-      const refugoRatePct = v.measuredVolume > 0
-        ? Math.min(100, (v.measuredRefugoQty / v.measuredVolume) * 100)
-        : null;
+      const refugoRatePct = v.ratePctCount > 0
+        ? Math.min(100, v.ratePctSum / v.ratePctCount)
+        : (v.measuredVolume > 0 ? Math.min(100, (v.measuredRefugoQty / v.measuredVolume) * 100) : null);
       const shareOfTotalPct = totalRefugos > 0 ? (v.totalRefugoQty / totalRefugos) * 100 : 0;
       const topMotiveEntry = Object.entries(v.reasons).sort((a, b) => b[1] - a[1])[0];
 
-      const driversInvolved = Object.values(v.driversMap)
+      const driversInvolved: PersonRefugoOnVehicle[] = Object.values(v.driversMap)
         .filter(d => d.refugoQty > 0 || d.tripsCount > 0)
-        .map(d => ({
+        .map(({ ratePctSum: dSum, ratePctCount: dCount, ...d }) => ({
           ...d,
-          refugoRatePct: d.measuredVolume > 0 ? Math.min(100, (d.measuredRefugoQty / d.measuredVolume) * 100) : null,
+          refugoRatePct: dCount > 0
+            ? Math.min(100, dSum / dCount)
+            : (d.measuredVolume > 0 ? Math.min(100, (d.measuredRefugoQty / d.measuredVolume) * 100) : null),
           shareInVehiclePct: v.totalRefugoQty > 0 ? (d.refugoQty / v.totalRefugoQty) * 100 : 0
         }))
         .sort((a, b) => b.refugoQty - a.refugoQty || (b.refugoRatePct ?? -1) - (a.refugoRatePct ?? -1));
 
-      const helpersInvolved = Object.values(v.helpersMap)
+      const helpersInvolved: PersonRefugoOnVehicle[] = Object.values(v.helpersMap)
         .filter(h => h.refugoQty > 0 || h.tripsCount > 0)
-        .map(h => ({
+        .map(({ ratePctSum: hSum, ratePctCount: hCount, ...h }) => ({
           ...h,
-          refugoRatePct: h.measuredVolume > 0 ? Math.min(100, (h.measuredRefugoQty / h.measuredVolume) * 100) : null,
+          refugoRatePct: hCount > 0
+            ? Math.min(100, hSum / hCount)
+            : (h.measuredVolume > 0 ? Math.min(100, (h.measuredRefugoQty / h.measuredVolume) * 100) : null),
           shareInVehiclePct: v.totalRefugoQty > 0 ? (h.refugoQty / v.totalRefugoQty) * 100 : 0
         }))
         .sort((a, b) => b.refugoQty - a.refugoQty || (b.refugoRatePct ?? -1) - (a.refugoRatePct ?? -1));
@@ -1141,13 +1616,22 @@ export function computeRefugoAnalytics({
       return b.totalRefugoQty - a.totalRefugoQty;
     });
 
-  const globalRefugoIndexPct = totalMeasuredVolume > 0
+  const globalWeightedIndexPct = totalMeasuredVolume > 0
     ? Math.min(100, (measuredRefugos / totalMeasuredVolume) * 100)
     : 0;
 
-  const globalPointedOnlyIndexPct = totalMeasuredVolume > 0
-    ? Math.min(100, (measuredPointedRefugos / totalMeasuredVolume) * 100)
-    : 0;
+  // Final percentage = arithmetic average across eligible conferences (Blitz OR pointed refugo / shortage)
+  const globalRefugoIndexPct = eligibleMeasuredCount > 0
+    ? Math.min(100, globalRatePctSum / eligibleMeasuredCount)
+    : globalWeightedIndexPct;
+
+  const globalPointedOnlyIndexPct = eligibleMeasuredCount > 0
+    ? Math.min(100, globalPointedRatePctSum / eligibleMeasuredCount)
+    : (totalMeasuredVolume > 0 ? Math.min(100, (measuredPointedRefugos / totalMeasuredVolume) * 100) : 0);
+
+  const blitzRgbIndexPct = blitzRgbRateCount > 0
+    ? Math.min(100, blitzRgbRateSum / blitzRgbRateCount)
+    : (blitzRgbVolume > 0 ? Math.min(100, (blitzRgbRefugos / blitzRgbVolume) * 100) : 0);
 
   // Critical vehicles: top 5 by refugo rate (or top by share if unmeasured) OR above global index
   const criticalVehiclePlates = new Set<string>();
@@ -1166,9 +1650,9 @@ export function computeRefugoAnalytics({
     Object.values(mapObj)
       .filter(p => p.totalRefugoQty > 0)
       .map(p => {
-        const refugoRatePct = p.measuredVolume > 0
-          ? Math.min(100, (p.measuredRefugoQty / p.measuredVolume) * 100)
-          : null;
+        const refugoRatePct = p.ratePctCount > 0
+          ? Math.min(100, p.ratePctSum / p.ratePctCount)
+          : (p.measuredVolume > 0 ? Math.min(100, (p.measuredRefugoQty / p.measuredVolume) * 100) : null);
         const shareOfTotalPct = totalRefugos > 0 ? (p.totalRefugoQty / totalRefugos) * 100 : 0;
         const topEntry = Object.entries(p.reasons).sort((a, b) => b[1] - a[1])[0];
         const platesList = Object.entries(p.platesMap)
@@ -1196,13 +1680,17 @@ export function computeRefugoAnalytics({
           shareOfTotalPct,
           totalTrips: p.totalTrips,
           tripsWithRefugo: p.tripsWithRefugo,
+          incidenceRatePct: p.totalTrips > 0 ? (p.tripsWithRefugo / p.totalTrips) * 100 : 0,
+          blitzTrips: p.blitzTrips,
+          blitzRefugoQty: p.blitzRefugoQty,
           platesMap: p.platesMap,
           platesList,
           reasons: p.reasons,
           topReason: topEntry ? topEntry[0] : '-',
           involvedInCriticalVehicles: criticalPlates.length > 0,
           criticalPlatesCount: criticalPlates.length,
-          criticalRefugoQty
+          criticalRefugoQty,
+          records: p.records.sort((a, b) => (b.date || '').localeCompare(a.date || ''))
         };
       })
       .sort((a, b) => {
@@ -1242,6 +1730,23 @@ export function computeRefugoAnalytics({
     })
     .sort((a, b) => b.avariasFound - a.avariasFound || b.blitzCount - a.blitzCount || b.boxesChecked - a.boxesChecked);
 
+  const mapRanking: MapRefugoRankItem[] = [...mapRankingAccum].sort((a, b) => {
+    const aRate = a.refugoRatePct ?? -1;
+    const bRate = b.refugoRatePct ?? -1;
+    if (b.totalRefugoQty !== a.totalRefugoQty) return b.totalRefugoQty - a.totalRefugoQty;
+    return bRate - aRate;
+  });
+
+  const mapCollabRanking = [
+    ...driverRanking,
+    ...helperRanking
+  ].sort((a, b) => {
+    const aRate = a.refugoRatePct ?? -1;
+    const bRate = b.refugoRatePct ?? -1;
+    if (bRate !== aRate) return bRate - aRate;
+    return b.totalRefugoQty - a.totalRefugoQty;
+  });
+
   return {
     totalRefugos,
     pointedRefugos,
@@ -1252,11 +1757,18 @@ export function computeRefugoAnalytics({
     measuredRefugos,
     measuredPointedRefugos,
     totalMeasuredVolume,
+    eligibleMeasuredCount,
     globalRefugoIndexPct,
     globalPointedOnlyIndexPct,
+    globalWeightedIndexPct,
+    blitzRgbRefugos,
+    blitzRgbVolume,
+    blitzRgbIndexPct,
     totalAuditsAnalysed,
     auditsWithRefugoCount,
     blitzCount,
+    blitzDrawnCount,
+    blitzPendingRoutes: blitzPendingRoutes.sort((a, b) => (b.date || '').localeCompare(a.date || '')),
     blitzBoxesChecked,
     blitzAvariasFound,
     vehiclesWithRefugoCount: vehiclesWithRefugo.length,
@@ -1266,6 +1778,8 @@ export function computeRefugoAnalytics({
     criticalVehiclePlates,
     driverRanking,
     helperRanking,
+    mapRanking,
+    mapCollabRanking,
     motiveRanking,
     assetRanking,
     blitzPlateRanking,

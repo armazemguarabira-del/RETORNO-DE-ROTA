@@ -4830,6 +4830,18 @@ export default function GestorDashboard({
                 <button
                   type="button"
                   onClick={() => {
+                    setRefugosSubTab('ranking_colaboradores');
+                    setGestorTab('refugos_dashboard');
+                  }}
+                  className="text-xs bg-indigo-600 hover:bg-indigo-700 text-white font-bold px-3 py-1.5 rounded-lg flex items-center gap-1.5 transition cursor-pointer"
+                >
+                  <Users className="h-3.5 w-3.5" />
+                  <span>Ranking por Colaboradores</span>
+                  <ArrowRight className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
                     setRefugosSubTab('ranking_veiculos');
                     setGestorTab('refugos_dashboard');
                   }}
@@ -4933,9 +4945,21 @@ export default function GestorDashboard({
 
               {/* Card 3: Motoristas & Ajudantes Envolvidos */}
               <div className="lg:col-span-4 bg-slate-50/50 p-5 rounded-xl border border-slate-100 space-y-4">
-                <h4 className="font-sans font-bold text-xs text-slate-800 uppercase tracking-wider">
-                  Motoristas & Ajudantes Envolvidos
-                </h4>
+                <div className="flex items-center justify-between">
+                  <h4 className="font-sans font-bold text-xs text-slate-800 uppercase tracking-wider">
+                    Motoristas & Ajudantes Envolvidos
+                  </h4>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRefugosSubTab('ranking_colaboradores');
+                      setGestorTab('refugos_dashboard');
+                    }}
+                    className="text-[10px] font-bold text-indigo-600 hover:underline cursor-pointer"
+                  >
+                    Ver todos
+                  </button>
+                </div>
 
                 {refugoSummary.driverRanking.length === 0 && refugoSummary.helperRanking.length === 0 ? (
                   <div className="text-center py-10 text-slate-400 text-xs italic">

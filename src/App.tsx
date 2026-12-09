@@ -2040,6 +2040,7 @@ export default function App() {
             <LigaView
               currentUser={currentUser}
               users={users}
+              drivers={drivers}
               audits={audits}
               importedRoutes={importedRoutes}
               carregamentos={carregamentos}

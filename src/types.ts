@@ -592,6 +592,10 @@ export interface BlitzRefugoEntry {
   userName: string;
   plate: string;
   routeMap: string;
+  driverId?: string;
+  driverName?: string;
+  helperId?: string;
+  helperName?: string;
   items: BlitzRefugoItem[];
   completedAt: string;
 }

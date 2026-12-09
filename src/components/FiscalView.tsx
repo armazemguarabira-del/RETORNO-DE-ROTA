@@ -1,8 +1,8 @@
 import React, { useState } from 'react';
-import { User, Driver, Vehicle, Product, ActiveAsset, AuditSession, AuditItem, AuditAssetItem, AuditExchangeItem, FiscalAlert, ImportedRoute, RouteObservation, Vale, ValeCollaborator, ReturnForecast, getAssetCode, getAssetCanonicalName, isExemptAsset, getAssetUnitCost, normalizeMapCode } from '../types';
+import { User, Driver, Vehicle, Product, ActiveAsset, AuditSession, AuditItem, AuditAssetItem, AuditExchangeItem, FiscalAlert, ImportedRoute, RouteObservation, Vale, ValeCollaborator, ReturnForecast, CarregamentoProcess, getAssetCode, getAssetCanonicalName, isExemptAsset, getAssetUnitCost, normalizeMapCode } from '../types';
 import { UnifiedCalendarPicker } from './UnifiedCalendarPicker';
 import { isClientFirebaseActive, saveDirectlyToFirestore, saveTargetedBatchToFirestore } from '../clientFirebase';
-import { ClipboardCheck, ShieldAlert, ArrowRight, ShieldCheck, CheckSquare, AlertTriangle, HelpCircle, Search, RefreshCw, XCircle, DollarSign, Calendar, SlidersHorizontal, FileSpreadsheet, Clock, CheckCircle2, Shield, Trash2, Camera, BarChart3, AlertCircle, Plus, PlusCircle, FileText, Check, Award, Eye, Calculator, Folder, Copy, X, ArrowUpCircle, ArrowDownCircle, Sparkles, FolderOpen, Download, FileCheck, PackageCheck, UserPlus, FileJson, Archive, Moon, Info, Edit3, Users, Table, LayoutGrid, Filter, Layers, Printer } from 'lucide-react';
+import { ClipboardCheck, ShieldAlert, ArrowRight, ShieldCheck, CheckSquare, AlertTriangle, HelpCircle, Search, RefreshCw, XCircle, DollarSign, Calendar, SlidersHorizontal, FileSpreadsheet, Clock, CheckCircle2, Shield, Trash2, Camera, BarChart3, AlertCircle, Plus, PlusCircle, FileText, Check, Award, Eye, Calculator, Folder, Copy, X, ArrowUpCircle, ArrowDownCircle, Sparkles, FolderOpen, Download, FileCheck, PackageCheck, UserPlus, FileJson, Archive, Moon, Info, Edit3, Users, Table, LayoutGrid, Filter, Layers, Printer, Zap } from 'lucide-react';
 import { ImageDB, PhotoRecord } from '../imageDb';
 import { jsPDF } from 'jspdf';
 import JSZip from 'jszip';
@@ -448,37 +448,92 @@ function isForecastActivePernoite(
   return true;
 }
 
+function buildActivePernoiteKeys(
+  importedRoutesList: ImportedRoute[] = [],
+  returnForecasts: ReturnForecast[] = [],
+  audits: AuditSession[] = []
+): { plates: Set<string>; maps: Set<string> } {
+  const plates = new Set<string>();
+  const maps = new Set<string>();
+
+  const explicitNonPernoiteMaps = new Set<string>();
+  (importedRoutesList || []).forEach(r => {
+    if (!r) return;
+    const normMap = r.routeMap ? normalizeMapCode(r.routeMap).toUpperCase() : '';
+    const plateUp = (r.plate || '').trim().toUpperCase();
+    if (r.isPernoite === true) {
+      if (plateUp) plates.add(plateUp);
+      if (normMap) maps.add(normMap);
+    } else if (r.isPernoite === false && normMap) {
+      explicitNonPernoiteMaps.add(normMap);
+    }
+  });
+
+  (audits || []).forEach(a => {
+    if (!a || !a.isPernoite) return;
+    const isClosed = (a.status === 'finalizado_ok' || a.status === 'finalizado_divergente') && !a.reopeningRequested;
+    if (isClosed) return;
+    const normMap = a.routeMap ? normalizeMapCode(a.routeMap).toUpperCase() : '';
+    const plateUp = (a.plate || '').trim().toUpperCase();
+    if (plateUp) plates.add(plateUp);
+    if (normMap) maps.add(normMap);
+    (a.unifiedMaps || []).forEach(um => {
+      const nUm = normalizeMapCode(um).toUpperCase();
+      if (nUm) maps.add(nUm);
+    });
+  });
+
+  (returnForecasts || []).forEach(f => {
+    if (!f || !isForecastActivePernoite(f, audits, importedRoutesList)) return;
+    const normFMap = f.routeMap ? normalizeMapCode(f.routeMap).toUpperCase() : '';
+    if (normFMap && explicitNonPernoiteMaps.has(normFMap)) return;
+    const plateUp = (f.plate || '').trim().toUpperCase();
+    if (plateUp) plates.add(plateUp);
+    if (normFMap) maps.add(normFMap);
+  });
+
+  return { plates, maps };
+}
+
+function isRoutePernoiteActive(
+  route: ImportedRoute,
+  pernoiteKeys: { plates: Set<string>; maps: Set<string> }
+): boolean {
+  if (!route) return false;
+  if (route.isPernoite) return true;
+  const normMap = route.routeMap ? normalizeMapCode(route.routeMap).toUpperCase() : '';
+  const plateUp = (route.plate || '').trim().toUpperCase();
+  if (normMap && pernoiteKeys.maps.has(normMap)) return true;
+  if (plateUp && pernoiteKeys.plates.has(plateUp)) return true;
+  return false;
+}
+
 function selectCircularBlitzRoutes(
-  importedRoutesForDate: ImportedRoute[], 
+  importedRoutesForDate: ImportedRoute[],
   returnForecasts: ReturnForecast[] = [],
   currentBlitzRoutes: ImportedRoute[] = [],
-  audits: AuditSession[] = []
+  audits: AuditSession[] = [],
+  targetCount: number = 2
 ): string[] {
   if (importedRoutesForDate.length === 0) return [];
 
-  // Identify distinct pernoite plates (tripStatus === 'pernoitam')
-  const pernoitePlates = new Set(
-    returnForecasts
-      .filter(f => isForecastActivePernoite(f, audits, importedRoutesForDate))
-      .map(f => f.plate.trim().toUpperCase())
-  );
+  const pernoiteKeys = buildActivePernoiteKeys(importedRoutesForDate, returnForecasts, audits);
 
   // A blitz route is valid if it is currently marked as blitz, belongs to the active date,
-  // has a valid plate, and that plate is not pernoitando.
-  const validBlitzRoutes = currentBlitzRoutes.filter(r => 
-    r.plate && r.plate.trim() !== "" && !pernoitePlates.has(r.plate.trim().toUpperCase())
+  // and is NOT pernoitando (by route flag, active audit, or forecast).
+  const validBlitzRoutes = currentBlitzRoutes.filter(r =>
+    !isRoutePernoiteActive(r, pernoiteKeys)
   );
 
-  // Keep up to 2 valid ones
-  const keptMaps = validBlitzRoutes.slice(0, 2).map(r => r.routeMap);
+  // Keep valid existing Blitzes (do not drop them when drawing a substitute!)
+  const keptMaps = validBlitzRoutes.map(r => r.routeMap);
+  const desiredCount = Math.max(targetCount, keptMaps.length);
 
-  if (keptMaps.length >= 2) {
-    // Already have 2 valid blitzes, don't draw any more!
+  if (keptMaps.length >= desiredCount) {
     return keptMaps;
   }
 
-  // How many more do we need to draw?
-  const neededCount = 2 - keptMaps.length;
+  const neededCount = desiredCount - keptMaps.length;
 
   // Gather plates that have ALREADY been audited or drawn for blitz previously across historical audits
   const checkedPlatesSet = new Set(
@@ -488,22 +543,17 @@ function selectCircularBlitzRoutes(
       .filter(Boolean)
   );
 
-  // Find candidate routes that can be drawn
-  // Candidates must:
-  // - Not be already kept as blitz
-  // - Have a non-empty plate
-  // - Not be pernoitando
-  const candidates = importedRoutesForDate.filter(r => {
-    if (!r.plate || r.plate.trim() === "") return false;
-    if (keptMaps.includes(r.routeMap)) return false;
-    if (pernoitePlates.has(r.plate.trim().toUpperCase())) return false;
-    return true;
-  });
+  // Candidates must NOT be kept already and must NOT be pernoitando
+  const allNonPernoite = importedRoutesForDate.filter(r =>
+    !keptMaps.includes(r.routeMap) &&
+    !isRoutePernoiteActive(r, pernoiteKeys)
+  );
 
-  // Split candidates into unchecked (never blitzed in audits) and checked
-  const uncheckedCandidates = candidates.filter(r => !checkedPlatesSet.has(r.plate.trim().toUpperCase()));
+  // Prefer open/non-closed routes with valid plates first
+  const candidatesWithPlate = allNonPernoite.filter(r => r.plate && r.plate.trim() !== '' && r.status !== 'fechado');
+  const fallbackWithPlate = allNonPernoite.filter(r => r.plate && r.plate.trim() !== '' && r.status === 'fechado');
+  const orderedPool = candidatesWithPlate.length > 0 ? candidatesWithPlate : allNonPernoite;
 
-  // Helper to shuffle candidates randomly for drawing
   function shuffle<T>(arr: T[]): T[] {
     const copy = [...arr];
     for (let i = copy.length - 1; i > 0; i--) {
@@ -513,43 +563,37 @@ function selectCircularBlitzRoutes(
     return copy;
   }
 
-  const shuffledUnchecked = shuffle(uncheckedCandidates);
-  const shuffledCandidates = shuffle(candidates);
+  const uncheckedCandidates = shuffle(
+    orderedPool.filter(r => !r.plate || !checkedPlatesSet.has(r.plate.trim().toUpperCase()))
+  );
+  const shuffledOrdered = shuffle(orderedPool);
+  const shuffledFallback = shuffle([...fallbackWithPlate, ...allNonPernoite]);
 
   const selectedNewMaps: string[] = [];
 
-  // Pick from unchecked candidates first (vehicles that have NEVER had a Blitz)
-  shuffledUnchecked.forEach(r => {
+  uncheckedCandidates.forEach(r => {
     if (selectedNewMaps.length < neededCount) {
       selectedNewMaps.push(r.routeMap);
     }
   });
 
-  // If still need more, pick from any candidates (circular fallback)
   if (selectedNewMaps.length < neededCount) {
-    shuffledCandidates.forEach(r => {
+    shuffledOrdered.forEach(r => {
       if (selectedNewMaps.length < neededCount && !selectedNewMaps.includes(r.routeMap)) {
         selectedNewMaps.push(r.routeMap);
       }
     });
   }
 
-  const result = [...keptMaps, ...selectedNewMaps];
-
-  // If we couldn't get exactly 2 maps, pad with first available non-pernoite maps
-  while (result.length < 2 && importedRoutesForDate.length > result.length) {
-    const nextMap = importedRoutesForDate.find(r => 
-      !result.includes(r.routeMap) && 
-      (!r.plate || !pernoitePlates.has(r.plate.trim().toUpperCase()))
-    );
-    if (nextMap) {
-      result.push(nextMap.routeMap);
-    } else {
-      break;
-    }
+  if (selectedNewMaps.length < neededCount) {
+    shuffledFallback.forEach(r => {
+      if (selectedNewMaps.length < neededCount && !selectedNewMaps.includes(r.routeMap)) {
+        selectedNewMaps.push(r.routeMap);
+      }
+    });
   }
 
-  return result.slice(0, 2);
+  return [...keptMaps, ...selectedNewMaps];
 }
 
 interface ReopeningInfo {
@@ -812,23 +856,42 @@ export default function FiscalView({
   // Toggle Pernoite across all modules (Imported Routes, Audits, Forecasts, Carregamentos)
   const handleTogglePernoite = (target: { routeMap?: string; plate?: string; isPernoite?: boolean }) => {
     const targetMap = (target.routeMap || '').trim().toUpperCase();
+    const targetMapNorm = targetMap ? normalizeMapCode(targetMap).toUpperCase() : '';
     const targetPlate = (target.plate || '').trim().toUpperCase();
     const nextPernoite = !target.isPernoite;
+    const nowIso = new Date().toISOString();
 
-    // 1. Update importedRoutes
+    const matchesRouteOrMap = (mapVal?: string, plateVal?: string, unified?: string[]): boolean => {
+      if (targetMap) {
+        const mUp = (mapVal || '').trim().toUpperCase();
+        const mNorm = mUp ? normalizeMapCode(mUp).toUpperCase() : '';
+        if (mUp === targetMap || (targetMapNorm && mNorm === targetMapNorm)) return true;
+        if (unified && unified.some(u => normalizeMapCode(u).toUpperCase() === targetMapNorm || u.trim().toUpperCase() === targetMap)) {
+          return true;
+        }
+        return false;
+      }
+      return Boolean(targetPlate && plateVal && plateVal.trim().toUpperCase() === targetPlate);
+    };
+
+    let removedBlitzFromRoute = false;
+
+    // 1. Update importedRoutes (if marked pernoite, strip isBlitz immediately so a pernoite vehicle NEVER keeps Blitz)
     let updatedRoutes = importedRoutes;
+    const changedRoutesForFirestore: ImportedRoute[] = [];
     if (onSaveImportedRoutes && importedRoutes.length > 0) {
       updatedRoutes = importedRoutes.map(r => {
-        const rMap = (r.routeMap || '').toUpperCase().trim();
-        const match = targetMap ? (rMap === targetMap) : (targetPlate && r.plate && r.plate.toUpperCase().trim() === targetPlate);
-        if (match) {
-          return {
+        if (matchesRouteOrMap(r.routeMap, r.plate)) {
+          if (nextPernoite && r.isBlitz) removedBlitzFromRoute = true;
+          const nextRoute: ImportedRoute = {
             ...r,
             isPernoite: nextPernoite,
+            isBlitz: nextPernoite ? false : r.isBlitz,
             descarregamentoStatus: (nextPernoite ? 'PERNOITE' : (r.unloadingEndTime ? 'DESCARREGADO' : (r.unloadingStartTime ? 'EM_DESCARGA' : 'AGUARDANDO_DESCARGA'))) as any,
-            updatedAt: new Date().toISOString(),
-            lastUpdatedBy: currentUser.name
+            updatedAt: nowIso
           };
+          changedRoutesForFirestore.push(nextRoute);
+          return nextRoute;
         }
         return r;
       });
@@ -837,20 +900,23 @@ export default function FiscalView({
 
     // 2. Update audits (only active/matching audits, never re-stamping closed historical sessions)
     let updatedAudits = audits;
+    const changedAuditsForFirestore: AuditSession[] = [];
     if (onSaveAudits && audits.length > 0) {
       updatedAudits = audits.map(a => {
         const isClosed = (a.status === 'finalizado_ok' || a.status === 'finalizado_divergente') && !a.reopeningRequested;
         if (isClosed) return a;
-        const aMap = (a.routeMap || '').toUpperCase().trim();
-        const match = targetMap ? (aMap === targetMap) : (targetPlate && a.plate && a.plate.toUpperCase().trim() === targetPlate);
-        if (match) {
-          return {
+        if (matchesRouteOrMap(a.routeMap, a.plate, a.unifiedMaps)) {
+          if (nextPernoite && a.isBlitz) removedBlitzFromRoute = true;
+          const nextAudit: AuditSession = {
             ...a,
             isPernoite: nextPernoite,
+            isBlitz: nextPernoite ? false : a.isBlitz,
             descarregamentoStatus: (nextPernoite ? 'PERNOITE' : (a.unloadingEndTime ? 'DESCARREGADO' : (a.unloadingStartTime ? 'EM_DESCARGA' : 'AGUARDANDO_DESCARGA'))) as any,
-            updatedAt: new Date().toISOString(),
+            updatedAt: nowIso,
             lastUpdatedBy: currentUser.name
           };
+          changedAuditsForFirestore.push(nextAudit);
+          return nextAudit;
         }
         return a;
       });
@@ -859,15 +925,17 @@ export default function FiscalView({
 
     // 3. Update returnForecasts
     let updatedForecasts = returnForecasts;
+    const changedForecastsForFirestore: ReturnForecast[] = [];
     if (onSaveForecasts && returnForecasts.length > 0) {
       updatedForecasts = returnForecasts.map(f => {
-        const fMap = (f.routeMap || '').toUpperCase().trim();
-        const match = targetMap ? (fMap === targetMap) : (targetPlate && f.plate && f.plate.toUpperCase().trim() === targetPlate);
-        if (match) {
-          return {
+        if (matchesRouteOrMap(f.routeMap, f.plate)) {
+          const nextForecast: ReturnForecast = {
             ...f,
-            tripStatus: (nextPernoite ? 'pernoitam' : 'retornam') as 'pernoitam' | 'retornam'
+            tripStatus: (nextPernoite ? 'pernoitam' : 'retornam') as 'pernoitam' | 'retornam',
+            updatedAt: nowIso
           };
+          changedForecastsForFirestore.push(nextForecast);
+          return nextForecast;
         }
         return f;
       });
@@ -876,15 +944,13 @@ export default function FiscalView({
 
     // 4. Update carregamentos
     let updatedCarreg = carregamentos;
+    const changedCarregForFirestore: CarregamentoProcess[] = [];
     if (onSaveCarregamentos && carregamentos && carregamentos.length > 0) {
       updatedCarreg = carregamentos.map(c => {
-        const cMap = (c.routeMap || '').toUpperCase().trim();
-        const match = targetMap ? (cMap === targetMap) : (targetPlate && c.plate && c.plate.toUpperCase().trim() === targetPlate);
-        if (match) {
-          return {
-            ...c,
-            isPernoite: nextPernoite
-          };
+        if (matchesRouteOrMap(c.routeMap, c.plate)) {
+          const nextC = { ...c, isPernoite: nextPernoite };
+          changedCarregForFirestore.push(nextC);
+          return nextC;
         }
         return c;
       });
@@ -893,18 +959,205 @@ export default function FiscalView({
 
     // 5. Direct Firestore persistence if active
     if (isClientFirebaseActive()) {
-      saveDirectlyToFirestore({
-        importedRoutes: updatedRoutes,
-        audits: updatedAudits,
-        returnForecasts: updatedForecasts,
-        carregamentoProcesses: updatedCarreg
-      }).catch(err => console.error("Error saving pernoite:", err));
+      const batchOps: Array<{ colName: string; item: any }> = [
+        ...changedRoutesForFirestore.map(item => ({ colName: 'importedRoutes', item })),
+        ...changedAuditsForFirestore.map(item => ({ colName: 'audits', item })),
+        ...changedForecastsForFirestore.map(item => ({ colName: 'returnForecasts', item })),
+        ...changedCarregForFirestore.map(item => ({ colName: 'carregamentoProcesses', item }))
+      ];
+      if (batchOps.length > 0) {
+        saveTargetedBatchToFirestore(batchOps, 5000).catch(err => console.error("Error saving pernoite:", err));
+      }
     }
 
     // 6. Dispatch custom event for real-time local sync
     window.dispatchEvent(new CustomEvent('logiroute_pernoite_updated', {
       detail: { routeMap: targetMap, plate: targetPlate, isPernoite: nextPernoite }
     }));
+
+    if (nextPernoite && removedBlitzFromRoute) {
+      alert(`🌙 Veículo ${targetPlate || targetMap} marcado como PERNOITE.\n\n⚡ Como ele estava sorteado na Blitz de Refugo, a Blitz foi removida automaticamente deste veículo. Agora você pode clicar em "Sortear Substituto (Blitz)" ou marcar manualmente "+ Blitz" em qualquer outro veículo sem pernoite.`);
+    }
+  };
+
+  // Manual toggle Blitz de Refugo by Auxiliar de Armazém on any non-pernoite vehicle
+  const handleToggleRouteBlitz = (route: ImportedRoute) => {
+    if (!onSaveImportedRoutes) return;
+    const routesForDate = importedRoutes.filter(r =>
+      r.routeDate === (route.routeDate || routeImportDate) ||
+      (!r.routeDate && r.importedAt && r.importedAt.startsWith(route.routeDate || routeImportDate))
+    );
+    const pernoiteKeys = buildActivePernoiteKeys(routesForDate, returnForecasts, audits);
+    const routeIsPernoite = isRoutePernoiteActive(route, pernoiteKeys);
+
+    if (!route.isBlitz && routeIsPernoite) {
+      alert(`BLOQUEIO DE BLITZ EM PERNOITE: O mapa ${route.routeMap} (${route.plate}) está marcado como PERNOITE e não pode ser selecionado para a Blitz de Refugo. Selecione qualquer veículo que NÃO esteja em pernoite.`);
+      return;
+    }
+
+    const normTarget = normalizeMapCode(route.routeMap).toUpperCase();
+    const targetUpper = route.routeMap.trim().toUpperCase();
+
+    const applyBlitzFlag = (nextBlitz: boolean) => {
+      const nowIso = new Date().toISOString();
+      const changedRoutes: ImportedRoute[] = [];
+      const updatedRoutes = importedRoutes.map(r => {
+        const sameId = r.id === route.id;
+        const sameMapSameDate =
+          normalizeMapCode(r.routeMap).toUpperCase() === normTarget &&
+          (r.routeDate || '') === (route.routeDate || '');
+        if (sameId || sameMapSameDate) {
+          const nextR: ImportedRoute = { ...r, isBlitz: nextBlitz, updatedAt: nowIso };
+          changedRoutes.push(nextR);
+          return nextR;
+        }
+        return r;
+      });
+      onSaveImportedRoutes(updatedRoutes);
+
+      const changedAudits: AuditSession[] = [];
+      if (onSaveAudits && audits.length > 0) {
+        const updatedAudits = audits.map(a => {
+          const isClosed = (a.status === 'finalizado_ok' || a.status === 'finalizado_divergente') && !a.reopeningRequested;
+          if (isClosed) return a;
+          const aNorm = normalizeMapCode(a.routeMap).toUpperCase();
+          const sameMap = aNorm === normTarget || a.routeMap.trim().toUpperCase() === targetUpper ||
+            (a.unifiedMaps && a.unifiedMaps.some(um => normalizeMapCode(um).toUpperCase() === normTarget));
+          const aDate = a.routeDate || a.arrivalDate;
+          const sameDate = !route.routeDate || !aDate || aDate === route.routeDate;
+          if (sameMap && sameDate) {
+            const nextA: AuditSession = { ...a, isBlitz: nextBlitz, updatedAt: nowIso, lastUpdatedBy: currentUser.name };
+            changedAudits.push(nextA);
+            return nextA;
+          }
+          return a;
+        });
+        if (changedAudits.length > 0) {
+          onSaveAudits(updatedAudits);
+        }
+      }
+
+      if (isClientFirebaseActive()) {
+        const batchOps: Array<{ colName: string; item: any }> = [
+          ...changedRoutes.map(item => ({ colName: 'importedRoutes', item })),
+          ...changedAudits.map(item => ({ colName: 'audits', item }))
+        ];
+        if (batchOps.length > 0) {
+          saveTargetedBatchToFirestore(batchOps, 5000).catch(err => console.error('Error saving blitz toggle:', err));
+        }
+      }
+    };
+
+    const nextBlitz = !route.isBlitz;
+    if (!nextBlitz) {
+      const hasExecutedAudit = audits.some(a => {
+        const aNorm = normalizeMapCode(a.routeMap).toUpperCase();
+        const sameMap = aNorm === normTarget || a.routeMap.trim().toUpperCase() === targetUpper ||
+          (a.unifiedMaps && a.unifiedMaps.some(um => normalizeMapCode(um).toUpperCase() === normTarget));
+        if (!sameMap) return false;
+        const aDate = a.routeDate || a.arrivalDate;
+        if (route.routeDate && aDate && aDate !== route.routeDate) return false;
+        return a.blitzBoxesChecked !== undefined || ((a.refugos || []).some(ref => (Number(ref.qty) || 0) > 0) && a.isBlitz);
+      });
+      if (hasExecutedAudit) {
+        requestConfirm(
+          '⚡ Remover Blitz já iniciada/realizada?',
+          `O mapa ${route.routeMap} (${route.plate}) já possui apontamentos de Blitz registrados. Deseja realmente remover a marcação de Blitz deste veículo?`,
+          () => applyBlitzFlag(false)
+        );
+        return;
+      }
+    }
+
+    applyBlitzFlag(nextBlitz);
+  };
+
+  // Draw a replacement Blitz vehicle (preserving valid non-pernoite Blitz vehicles)
+  const handleDrawSubstituteBlitz = () => {
+    if (!onSaveImportedRoutes) return;
+    const routesForActiveDate = importedRoutes.filter(r =>
+      r.routeDate === routeImportDate ||
+      (!r.routeDate && r.importedAt && r.importedAt.startsWith(routeImportDate))
+    );
+    if (routesForActiveDate.length === 0) {
+      alert(`Nenhum mapa importado para a data ${routeImportDate}.`);
+      return;
+    }
+
+    const pernoiteKeys = buildActivePernoiteKeys(routesForActiveDate, returnForecasts, audits);
+    const nonPernoiteRoutes = routesForActiveDate.filter(r => !isRoutePernoiteActive(r, pernoiteKeys));
+    if (nonPernoiteRoutes.length === 0) {
+      alert('Todos os veículos desta data estão marcados como PERNOITE. Desmarque o pernoite de algum veículo antes de sortear a Blitz.');
+      return;
+    }
+
+    const validExistingBlitz = nonPernoiteRoutes.filter(r => r.isBlitz);
+    const desiredTarget = validExistingBlitz.length < 2
+      ? Math.min(2, nonPernoiteRoutes.length)
+      : Math.min(validExistingBlitz.length + 1, nonPernoiteRoutes.length);
+
+    const blitzMaps = selectCircularBlitzRoutes(
+      routesForActiveDate,
+      returnForecasts,
+      validExistingBlitz,
+      audits,
+      desiredTarget
+    );
+
+    const nowIso = new Date().toISOString();
+    const changedRoutes: ImportedRoute[] = [];
+    const updatedRoutes = importedRoutes.map(r => {
+      const isThisDate = r.routeDate === routeImportDate || (!r.routeDate && r.importedAt && r.importedAt.startsWith(routeImportDate));
+      if (!isThisDate) return r;
+      const shouldBeBlitz = blitzMaps.includes(r.routeMap);
+      if (Boolean(r.isBlitz) !== shouldBeBlitz) {
+        const nextR: ImportedRoute = { ...r, isBlitz: shouldBeBlitz, updatedAt: nowIso };
+        changedRoutes.push(nextR);
+        return nextR;
+      }
+      return r;
+    });
+
+    onSaveImportedRoutes(updatedRoutes);
+
+    const changedAudits: AuditSession[] = [];
+    if (onSaveAudits && audits.length > 0) {
+      const blitzMapNorms = new Set(blitzMaps.map(m => normalizeMapCode(m).toUpperCase()));
+      const updatedAudits = audits.map(a => {
+        const isClosed = (a.status === 'finalizado_ok' || a.status === 'finalizado_divergente') && !a.reopeningRequested;
+        if (isClosed) return a;
+        const aDate = a.routeDate || a.arrivalDate;
+        if (aDate && aDate !== routeImportDate) return a;
+        const aNorm = normalizeMapCode(a.routeMap).toUpperCase();
+        const isInDate = routesForActiveDate.some(r => normalizeMapCode(r.routeMap).toUpperCase() === aNorm);
+        if (!isInDate) return a;
+        const shouldBeBlitz = !a.isPernoite && (blitzMapNorms.has(aNorm) || (a.unifiedMaps || []).some(um => blitzMapNorms.has(normalizeMapCode(um).toUpperCase())));
+        if (Boolean(a.isBlitz) !== shouldBeBlitz) {
+          const nextA: AuditSession = { ...a, isBlitz: shouldBeBlitz, updatedAt: nowIso, lastUpdatedBy: currentUser.name };
+          changedAudits.push(nextA);
+          return nextA;
+        }
+        return a;
+      });
+      if (changedAudits.length > 0) onSaveAudits(updatedAudits);
+    }
+
+    if (isClientFirebaseActive()) {
+      const batchOps: Array<{ colName: string; item: any }> = [
+        ...changedRoutes.map(item => ({ colName: 'importedRoutes', item })),
+        ...changedAudits.map(item => ({ colName: 'audits', item }))
+      ];
+      if (batchOps.length > 0) {
+        saveTargetedBatchToFirestore(batchOps, 5000).catch(err => console.error('Error saving substitute blitz:', err));
+      }
+    }
+
+    const blitzDetails = routesForActiveDate
+      .filter(r => blitzMaps.includes(r.routeMap))
+      .map(r => `• Mapa: ${r.routeMap} - Placa: ${r.plate || 'S/P'}`)
+      .join('\n');
+
+    alert(`⚡ Sorteio de Blitz Atualizado (Sem Pernoite)!\n\nVeículos ativos na Blitz (${blitzMaps.length}):\n${blitzDetails}`);
   };
 
   // Concurrency tracking state
@@ -3768,52 +4021,55 @@ export default function FiscalView({
 
   // Date and state for Route Import - ALWAYS starts on today's local date, fully controllable by the user
   const [routeImportDate, setRouteImportDate] = useState<string>(() => getTodayLocalDateStr());
+  const autoDrawnBlitzDatesRef = React.useRef<Set<string>>(new Set());
 
-  // Auto-assign and balance circular blitz routes (exactly 2 per day, swapping out pernoite vehicles)
+  // Enforce pernoite exclusion from Blitz without overwriting manual selections by Auxiliar de Armazém
   React.useEffect(() => {
     if (!importedRoutes || importedRoutes.length === 0 || !onSaveImportedRoutes) return;
-    
-    // Find routes of the active date
-    const routesForActiveDate = importedRoutes.filter(r => 
-      r.routeDate === routeImportDate || 
+
+    const routesForActiveDate = importedRoutes.filter(r =>
+      r.routeDate === routeImportDate ||
       (!r.routeDate && r.importedAt && r.importedAt.startsWith(routeImportDate))
     );
     if (routesForActiveDate.length === 0) return;
 
-    // Identify distinct pernoite plates (tripStatus === 'pernoitam')
-    const pernoitePlates = new Set(
-      (returnForecasts || [])
-        .filter(f => isForecastActivePernoite(f, audits, importedRoutes))
-        .map(f => f.plate.trim().toUpperCase())
-    );
-
-    // Find routes that are currently marked as blitz
+    const pernoiteKeys = buildActivePernoiteKeys(routesForActiveDate, returnForecasts, audits);
     const currentBlitzRoutes = routesForActiveDate.filter(r => r.isBlitz);
-    
-    // Check if any current blitz route is on a pernoite vehicle, or if we don't match the target blitz count
-    const hasPernoiteInBlitz = currentBlitzRoutes.some(r => r.plate && pernoitePlates.has(r.plate.trim().toUpperCase()));
-    const targetBlitzCount = Math.min(2, routesForActiveDate.length);
-    const needsRecalculation = (currentBlitzRoutes.length !== targetBlitzCount && routesForActiveDate.length > 0) || hasPernoiteInBlitz;
+    const pernoiteBlitzRoutes = currentBlitzRoutes.filter(r => isRoutePernoiteActive(r, pernoiteKeys));
 
-    if (needsRecalculation) {
-      // Choose exactly 2 circular blitz routes, avoiding pernoite plates
-      const blitzMaps = selectCircularBlitzRoutes(routesForActiveDate, returnForecasts, currentBlitzRoutes, audits);
+    // 1. Always strip Blitz from any route that became Pernoite
+    if (pernoiteBlitzRoutes.length > 0) {
+      const pernoiteIds = new Set(pernoiteBlitzRoutes.map(r => r.id));
+      const updated = importedRoutes.map(r => pernoiteIds.has(r.id) ? { ...r, isBlitz: false } : r);
+      onSaveImportedRoutes(updated);
+      return;
+    }
+
+    // 2. Only auto-draw initial circular Blitz once per date when ZERO Blitz routes exist yet
+    if (currentBlitzRoutes.length === 0 && !autoDrawnBlitzDatesRef.current.has(routeImportDate)) {
+      const nonPernoiteRoutes = routesForActiveDate.filter(r => !isRoutePernoiteActive(r, pernoiteKeys));
+      if (nonPernoiteRoutes.length === 0) return;
+      autoDrawnBlitzDatesRef.current.add(routeImportDate);
+
+      const targetCount = Math.min(2, nonPernoiteRoutes.length);
+      const blitzMaps = selectCircularBlitzRoutes(routesForActiveDate, returnForecasts, [], audits, targetCount);
       const updated = importedRoutes.map(r => {
         const isThisDate = r.routeDate === routeImportDate || (!r.routeDate && r.importedAt && r.importedAt.startsWith(routeImportDate));
         if (isThisDate) {
           const shouldBeBlitz = blitzMaps.includes(r.routeMap);
-          if (r.isBlitz !== shouldBeBlitz) {
+          if (Boolean(r.isBlitz) !== shouldBeBlitz) {
             return { ...r, isBlitz: shouldBeBlitz };
           }
         }
         return r;
       });
 
-      // Avoid infinite update loops by checking if there is any actual difference in isBlitz flags
-      const isDifferent = updated.some((r, idx) => r.isBlitz !== importedRoutes[idx].isBlitz);
+      const isDifferent = updated.some((r, idx) => Boolean(r.isBlitz) !== Boolean(importedRoutes[idx].isBlitz));
       if (isDifferent) {
         onSaveImportedRoutes(updated);
       }
+    } else if (currentBlitzRoutes.length > 0) {
+      autoDrawnBlitzDatesRef.current.add(routeImportDate);
     }
   }, [importedRoutes, routeImportDate, returnForecasts, audits, onSaveImportedRoutes]);
 
@@ -4169,8 +4425,8 @@ export default function FiscalView({
   };
 
   const handleForceRecalculateBlitz = () => {
-    const routesForActiveDate = importedRoutes.filter(r => 
-      r.routeDate === routeImportDate || 
+    const routesForActiveDate = importedRoutes.filter(r =>
+      r.routeDate === routeImportDate ||
       (!r.routeDate && r.importedAt && r.importedAt.startsWith(routeImportDate))
     );
     if (routesForActiveDate.length === 0) {
@@ -4178,12 +4434,44 @@ export default function FiscalView({
       return;
     }
 
-    // Run circular blitz selection ignoring current selections
-    const blitzMaps = selectCircularBlitzRoutes(routesForActiveDate, returnForecasts, [], audits);
+    const pernoiteKeys = buildActivePernoiteKeys(routesForActiveDate, returnForecasts, audits);
+    const nonPernoiteRoutes = routesForActiveDate.filter(r => !isRoutePernoiteActive(r, pernoiteKeys));
+    if (nonPernoiteRoutes.length === 0) {
+      alert('Todos os veículos importados para esta data estão marcados como PERNOITE. Desmarque o pernoite de algum veículo para realizar o sorteio da Blitz.');
+      return;
+    }
+
+    // Preserve any non-pernoite Blitz that has ALREADY been executed in audit/conferência
+    const executedBlitzRoutes = nonPernoiteRoutes.filter(r => {
+      if (!r.isBlitz) return false;
+      const rNorm = normalizeMapCode(r.routeMap).toUpperCase();
+      return audits.some(a => {
+        const aNorm = normalizeMapCode(a.routeMap).toUpperCase();
+        const sameMap = aNorm === rNorm || (a.unifiedMaps || []).some(um => normalizeMapCode(um).toUpperCase() === rNorm);
+        if (!sameMap) return false;
+        return a.blitzBoxesChecked !== undefined || r.status === 'em_analise' || r.status === 'fechado';
+      });
+    });
+
+    const targetCount = Math.min(2, nonPernoiteRoutes.length);
+    const blitzMaps = selectCircularBlitzRoutes(
+      routesForActiveDate,
+      returnForecasts,
+      executedBlitzRoutes,
+      audits,
+      targetCount
+    );
+    const nowIso = new Date().toISOString();
+    const changedRoutes: ImportedRoute[] = [];
     const updated = importedRoutes.map(r => {
       const isThisDate = r.routeDate === routeImportDate || (!r.routeDate && r.importedAt && r.importedAt.startsWith(routeImportDate));
       if (isThisDate) {
-        return { ...r, isBlitz: blitzMaps.includes(r.routeMap) };
+        const shouldBeBlitz = blitzMaps.includes(r.routeMap);
+        if (Boolean(r.isBlitz) !== shouldBeBlitz) {
+          const nextR: ImportedRoute = { ...r, isBlitz: shouldBeBlitz, updatedAt: nowIso };
+          changedRoutes.push(nextR);
+          return nextR;
+        }
       }
       return r;
     });
@@ -4191,8 +4479,11 @@ export default function FiscalView({
     if (onSaveImportedRoutes) {
       onSaveImportedRoutes(updated);
     }
-    if (isClientFirebaseActive()) {
-      saveDirectlyToFirestore({ importedRoutes: updated });
+    if (isClientFirebaseActive() && changedRoutes.length > 0) {
+      saveTargetedBatchToFirestore(
+        changedRoutes.map(item => ({ colName: 'importedRoutes', item })),
+        5000
+      ).catch(() => {});
     }
 
     const blitzDetails = routesForActiveDate
@@ -4200,7 +4491,7 @@ export default function FiscalView({
       .map(r => `• Mapa: ${r.routeMap} - Placa: ${r.plate || 'S/P'}`)
       .join('\n');
 
-    alert(`⚡ Sorteio Circular de Blitz de Refugo Realizado com Sucesso!\n\nVeículos sorteados para Blitz (${blitzMaps.length} de 2):\n${blitzDetails || 'Nenhum'}`);
+    alert(`⚡ Sorteio Circular de Blitz de Refugo Realizado!\n\nVeículos sorteados sem pernoite (${blitzMaps.length} de ${targetCount}):\n${blitzDetails || 'Nenhum'}`);
   };
 
   const handleManualMapSubmit = (e: React.FormEvent) => {
@@ -5956,8 +6247,11 @@ export default function FiscalView({
 
   const downloadSingleAuditPDF = async (audit: AuditSession, returnDoc: boolean = false): Promise<any> => {
     try {
-      // Load photos from ImageDB
-      const photos = await ImageDB.getPhotosByAudit(audit.id);
+      // Load photos from ImageDB with strict 1s timeout to prevent hanging
+      const photos = await Promise.race([
+        ImageDB.getPhotosByAudit(audit.id),
+        new Promise<PhotoRecord[]>((resolve) => setTimeout(() => resolve([]), 1000))
+      ]).catch(() => [] as PhotoRecord[]);
       
       const rawArrival = String(audit.arrivalDate || new Date().toISOString().split('T')[0]).trim();
       const formattedDate = rawArrival.includes('-') && rawArrival.split('-').length === 3
@@ -6803,6 +7097,22 @@ export default function FiscalView({
       ? activeSession.unifiedMaps.map(m => normalizeMapCode(m).toUpperCase())
       : activeSession.routeMap.split('+').map(m => normalizeMapCode(m).toUpperCase());
 
+    const matchedRoutesForSession = importedRoutes.filter(r => {
+      const rNorm = normalizeMapCode(r.routeMap).toUpperCase();
+      return rNorm === sessionMapNorm || sessionMemberMaps.includes(rNorm) || r.routeMap.toUpperCase() === activeSession.routeMap.toUpperCase();
+    });
+    const sessionIsPernoite = Boolean(activeSession.isPernoite || matchedRoutesForSession.some(r => r.isPernoite));
+    const sessionIsBlitz = Boolean(!sessionIsPernoite && (activeSession.isBlitz || matchedRoutesForSession.some(r => r.isBlitz)));
+    const sessionRefugoTotal = (activeSession.refugos || []).reduce((sum, r) => sum + (Number(r.qty) || 0), 0);
+    const blitzProcessDone = activeSession.blitzBoxesChecked !== undefined && sessionRefugoTotal > 0;
+
+    if (sessionIsBlitz && !blitzProcessDone) {
+      alert(
+        `BLOQUEIO DE BLITZ OBRIGATÓRIA:\n\nO mapa ${activeSession.routeMap} (${activeSession.plate}) está sorteado na Blitz de Refugo e NÃO concluiu o processo obrigatório de Blitz (${activeSession.blitzBoxesChecked === undefined ? 'Caixas vistoriadas não informadas' : 'Nenhum refugo apontado'}).\n\nClique em "Solicitar Reconferência Física" para o conferente executar a Blitz completa antes de concluir a baixa (ou caso o veículo tenha pernoitado, marque como Pernoite e sorteie um substituto).`
+      );
+      return;
+    }
+
     // Check if monitoramento reported a discrepancy (normalized & unified map match)
     const matchedRouteWithObs = importedRoutes.find(r => {
       if (!r.discrepancyObservation) return false;
@@ -6846,6 +7156,10 @@ export default function FiscalView({
 
         const updatedSession: AuditSession = {
           ...activeSession,
+          isBlitz: sessionIsBlitz || (activeSession.blitzBoxesChecked !== undefined),
+          blitzAvariasFound: (sessionIsBlitz || activeSession.blitzBoxesChecked !== undefined)
+            ? Math.max(Number(activeSession.blitzAvariasFound) || 0, sessionRefugoTotal)
+            : activeSession.blitzAvariasFound,
           items: itemsWithUpdatedFiscal,
           assets: assetsWithUpdatedFiscal,
           status: finalStatus,
@@ -8586,44 +8900,84 @@ export default function FiscalView({
 
                   {/* Circular Blitz Banner & Quick Draw Trigger */}
                   {(() => {
-                    const blitzesToday = selectedRoutes.filter(r => r.isBlitz);
+                    const pernoiteKeysToday = buildActivePernoiteKeys(selectedRoutes, returnForecasts, audits);
+                    const nonPernoiteRoutesToday = selectedRoutes.filter(r => !isRoutePernoiteActive(r, pernoiteKeysToday));
+                    const blitzesToday = selectedRoutes.filter(r => r.isBlitz && !isRoutePernoiteActive(r, pernoiteKeysToday));
+                    const needsSubstitute = blitzesToday.length < Math.min(2, nonPernoiteRoutesToday.length);
+
                     return (
-                      <div className="bg-gradient-to-r from-red-50 via-amber-50 to-orange-50 border border-red-200/80 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-xs">
+                      <div className="bg-gradient-to-r from-red-50 via-amber-50 to-orange-50 border border-red-200/80 rounded-xl p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3 shadow-xs">
                         <div className="space-y-1">
-                          <div className="flex items-center space-x-2">
+                          <div className="flex flex-wrap items-center gap-2">
                             <span className="bg-red-600 text-white px-1.5 py-0.5 rounded text-[10px] font-black">⚡ BLITZ</span>
                             <h4 className="text-xs font-extrabold text-slate-900 uppercase tracking-wider">
-                              Veículos Sorteados para Blitz de Refugo (2x por Dia)
+                              Veículos Sorteados para Blitz de Refugo ({blitzesToday.length} / {Math.min(2, nonPernoiteRoutesToday.length)} sem pernoite)
                             </h4>
                           </div>
                           {blitzesToday.length > 0 ? (
                             <div className="flex flex-wrap items-center gap-2 pt-1">
-                              {blitzesToday.map(b => (
-                                <span key={b.id} className="bg-white border border-red-300 text-red-900 font-extrabold text-[11px] px-2.5 py-1 rounded-lg shadow-xs flex items-center space-x-1 font-mono">
-                                  <span>Mapa {b.routeMap}</span>
-                                  <span className="text-slate-300 font-normal">|</span>
-                                  <span className="text-slate-700">Placa: {b.plate}</span>
-                                </span>
-                              ))}
+                              {blitzesToday.map(b => {
+                                const bNorm = normalizeMapCode(b.routeMap).toUpperCase();
+                                const hasExecuted = audits.some(a => {
+                                  const aNorm = normalizeMapCode(a.routeMap).toUpperCase();
+                                  const sameMap = aNorm === bNorm || (a.unifiedMaps || []).some(um => normalizeMapCode(um).toUpperCase() === bNorm);
+                                  if (!sameMap) return false;
+                                  return a.blitzBoxesChecked !== undefined && ((a.refugos || []).reduce((s, ref) => s + (Number(ref.qty) || 0), 0) > 0);
+                                });
+                                return (
+                                  <span key={b.id} className={`bg-white border font-extrabold text-[11px] px-2.5 py-1 rounded-lg shadow-xs flex items-center space-x-1.5 font-mono ${hasExecuted ? 'border-emerald-400 text-emerald-900' : 'border-red-300 text-red-900'}`}>
+                                    <span>Mapa {b.routeMap}</span>
+                                    <span className="text-slate-300 font-normal">|</span>
+                                    <span className="text-slate-700">Placa: {b.plate}</span>
+                                    <span className={`text-[9px] px-1.5 py-0.5 rounded font-sans uppercase ${hasExecuted ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'}`}>
+                                      {hasExecuted ? '✓ Executada' : '⏳ Pendente'}
+                                    </span>
+                                  </span>
+                                );
+                              })}
                             </div>
                           ) : (
                             <p className="text-[11px] text-slate-600 font-medium">
-                              {total > 0 
-                                ? "Nenhuma blitz atribuída ainda. Clique ao lado para realizar o sorteio circular das 2 blitzes de refugo do dia."
+                              {total > 0
+                                ? "Nenhuma blitz ativa no momento (ou veículos sorteados entraram em Pernoite). Clique ao lado para sortear veículos sem pernoite ou marque '+ Blitz' manualmente nos cards abaixo."
                                 : "Importe os mapas do dia via rotina 03.11.49.02 para sortear as blitzes."}
+                            </p>
+                          )}
+                          {needsSubstitute && total > 0 && blitzesToday.length > 0 && (
+                            <p className="text-[11px] text-amber-800 font-bold pt-0.5">
+                              ⚠️ Faltam veículos na Blitz (pernoite removido ou abaixo de 2). Clique em "Sortear Substituto" ou marque "+ Blitz" em outro veículo sem pernoite.
                             </p>
                           )}
                         </div>
 
                         {total > 0 && (
-                          <button
-                            type="button"
-                            onClick={handleForceRecalculateBlitz}
-                            className="shrink-0 bg-red-600 hover:bg-red-700 text-white font-extrabold text-xs px-3.5 py-2 rounded-lg shadow-sm transition flex items-center justify-center space-x-1.5 cursor-pointer uppercase tracking-wider"
-                          >
-                            <RefreshCw className="h-3.5 w-3.5" />
-                            <span>Redistribuir Blitz Hoje (2x)</span>
-                          </button>
+                          <div className="flex flex-wrap items-center gap-2 shrink-0">
+                            <button
+                              type="button"
+                              onClick={handleDrawSubstituteBlitz}
+                              disabled={nonPernoiteRoutesToday.length === 0}
+                              className={`font-extrabold text-xs px-3.5 py-2 rounded-lg shadow-sm transition flex items-center justify-center space-x-1.5 uppercase tracking-wider ${
+                                nonPernoiteRoutesToday.length === 0
+                                  ? 'bg-slate-200 text-slate-400 cursor-not-allowed'
+                                  : needsSubstitute
+                                    ? 'bg-amber-500 hover:bg-amber-600 text-slate-950 cursor-pointer ring-2 ring-amber-300'
+                                    : 'bg-indigo-600 hover:bg-indigo-700 text-white cursor-pointer'
+                              }`}
+                              title="Mantém as blitzes válidas atuais e sorteia outro veículo sem pernoite para completar ou adicionar"
+                            >
+                              <Zap className="h-3.5 w-3.5" />
+                              <span>{needsSubstitute ? 'Sortear Substituto (Blitz)' : '+ Sortear Veículo Blitz'}</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={handleForceRecalculateBlitz}
+                              className="bg-red-600 hover:bg-red-700 text-white font-extrabold text-xs px-3.5 py-2 rounded-lg shadow-sm transition flex items-center justify-center space-x-1.5 cursor-pointer uppercase tracking-wider"
+                            >
+                              <RefreshCw className="h-3.5 w-3.5" />
+                              <span>Redistribuir Blitz Hoje (2x)</span>
+                            </button>
+                          </div>
                         )}
                       </div>
                     );
@@ -8635,22 +8989,24 @@ export default function FiscalView({
                       {selectedRoutes.map(route => {
                         const isClosed = route.status === 'fechado';
                         const isConferindo = route.status === 'conferindo';
+                        const pernoiteKeysCard = buildActivePernoiteKeys(selectedRoutes, returnForecasts, audits);
+                        const routePernoite = isRoutePernoiteActive(route, pernoiteKeysCard);
 
                         return (
                           <div key={route.id} className={`p-3.5 rounded-xl border flex flex-col justify-between space-y-2.5 transition-all ${
-                            route.isPernoite
+                            routePernoite
                               ? 'bg-purple-50/50 border-purple-300 ring-1 ring-purple-200'
-                              : isClosed 
-                                ? 'bg-emerald-50/5 border-emerald-200/60' 
-                                : isConferindo 
-                                  ? 'bg-amber-50/10 border-amber-300' 
+                              : isClosed
+                                ? 'bg-emerald-50/5 border-emerald-200/60'
+                                : isConferindo
+                                  ? 'bg-amber-50/10 border-amber-300'
                                   : 'bg-white border-slate-200 hover:border-slate-300'
                           }`}>
-                            <div className="flex justify-between items-start">
-                              <div className="space-y-1">
+                            <div className="flex justify-between items-start gap-2">
+                              <div className="space-y-1 min-w-0">
                                 <div className="flex items-center space-x-2">
                                   <span className="font-extrabold text-sm text-slate-900 block">{route.routeMap}</span>
-                                  {route.isPernoite && (
+                                  {routePernoite && (
                                     <span className="bg-purple-100 text-purple-800 text-[8px] font-extrabold px-1.5 py-0.5 rounded border border-purple-300 flex items-center space-x-0.5">
                                       <Moon className="h-2.5 w-2.5 text-purple-600 fill-purple-600" />
                                       <span>PERNOITE</span>
@@ -8660,9 +9016,9 @@ export default function FiscalView({
                                 <div className="space-y-0.5">
                                   <div className="flex flex-wrap items-center gap-1.5">
                                     <span className="font-mono text-[10px] text-slate-400">Placa: {route.plate}</span>
-                                    {route.isBlitz && (
+                                    {route.isBlitz && !routePernoite && (
                                       <span className="bg-red-100 text-red-700 text-[8px] font-extrabold px-1.5 py-0.5 rounded border border-red-200 uppercase tracking-wider animate-pulse">
-                                        ⚡ Blitz de Refugo (2x Dia)
+                                        ⚡ Blitz de Refugo
                                       </span>
                                     )}
                                   </div>
@@ -8681,28 +9037,53 @@ export default function FiscalView({
                                   </div>
                                 </div>
                               </div>
-                              <div className="flex items-center space-x-1.5">
+                              <div className="flex flex-wrap items-center justify-end gap-1 shrink-0">
+                                <button
+                                  type="button"
+                                  disabled={routePernoite}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleToggleRouteBlitz(route);
+                                  }}
+                                  className={`text-[9px] font-bold px-2 py-1 rounded transition-all flex items-center space-x-1 border ${
+                                    routePernoite
+                                      ? 'bg-slate-100 text-slate-400 border-slate-200 cursor-not-allowed'
+                                      : route.isBlitz
+                                        ? 'bg-red-600 hover:bg-red-700 text-white border-red-700 shadow-xs cursor-pointer'
+                                        : 'bg-white hover:bg-red-50 text-slate-600 hover:text-red-700 border-slate-200 hover:border-red-300 cursor-pointer'
+                                  }`}
+                                  title={
+                                    routePernoite
+                                      ? 'Veículo em Pernoite não pode ser marcado na Blitz'
+                                      : route.isBlitz
+                                        ? 'Remover marcação de Blitz deste veículo'
+                                        : 'Marcar manualmente este veículo para Blitz de Refugo'
+                                  }
+                                >
+                                  <Zap className={`h-3 w-3 ${route.isBlitz && !routePernoite ? 'text-white fill-white' : 'text-amber-500'}`} />
+                                  <span>{routePernoite ? 'Sem Blitz' : route.isBlitz ? 'Blitz Ativa' : '+ Blitz'}</span>
+                                </button>
                                 <button
                                   type="button"
                                   onClick={(e) => {
                                     e.stopPropagation();
-                                    handleTogglePernoite({ routeMap: route.routeMap, plate: route.plate, isPernoite: route.isPernoite });
+                                    handleTogglePernoite({ routeMap: route.routeMap, plate: route.plate, isPernoite: routePernoite });
                                   }}
                                   className={`text-[9px] font-bold px-2 py-1 rounded transition-all flex items-center space-x-1 cursor-pointer border ${
-                                    route.isPernoite
+                                    routePernoite
                                       ? 'bg-purple-600 hover:bg-purple-700 text-white border-purple-700 shadow-xs'
                                       : 'bg-white hover:bg-purple-50 text-slate-600 hover:text-purple-700 border-slate-200 hover:border-purple-300'
                                   }`}
-                                  title={route.isPernoite ? "Desmarcar pernoite (veículo volta para o indicador normal)" : "Marcar veículo como Pernoite"}
+                                  title={routePernoite ? "Desmarcar pernoite (veículo volta para o indicador normal)" : "Marcar veículo como Pernoite"}
                                 >
-                                  <Moon className={`h-3 w-3 ${route.isPernoite ? 'text-white fill-white' : 'text-slate-400'}`} />
-                                  <span>{route.isPernoite ? 'Pernoite' : '+ Pernoite'}</span>
+                                  <Moon className={`h-3 w-3 ${routePernoite ? 'text-white fill-white' : 'text-slate-400'}`} />
+                                  <span>{routePernoite ? 'Pernoite' : '+ Pernoite'}</span>
                                 </button>
                                 <span className={`text-[8px] font-extrabold uppercase px-2 py-0.5 rounded ${
-                                  isClosed 
-                                    ? 'bg-emerald-100 text-emerald-800' 
-                                    : isConferindo 
-                                      ? 'bg-amber-100 text-amber-800 animate-pulse' 
+                                  isClosed
+                                    ? 'bg-emerald-100 text-emerald-800'
+                                    : isConferindo
+                                      ? 'bg-amber-100 text-amber-800 animate-pulse'
                                       : 'bg-slate-100 text-slate-600'
                                 }`}>
                                   {isClosed ? 'Fechado' : isConferindo ? 'Conferindo' : 'Pendente'}
@@ -8784,6 +9165,23 @@ export default function FiscalView({
                               <button
                                 type="button"
                                 onClick={() => {
+                                  if (route.isBlitz && !routePernoite) {
+                                    const rNorm = normalizeMapCode(route.routeMap).toUpperCase();
+                                    const hasExecutedBlitz = audits.some(a => {
+                                      const aNorm = normalizeMapCode(a.routeMap).toUpperCase();
+                                      const sameMap = aNorm === rNorm || (a.unifiedMaps || []).some(um => normalizeMapCode(um).toUpperCase() === rNorm);
+                                      if (!sameMap) return false;
+                                      const totalRef = (a.refugos || []).reduce((s, ref) => s + (Number(ref.qty) || 0), 0);
+                                      return a.blitzBoxesChecked !== undefined && totalRef > 0;
+                                    });
+                                    if (!hasExecutedBlitz) {
+                                      alert(
+                                        `BLOQUEIO DE BLITZ OBRIGATÓRIA:\n\nO mapa ${route.routeMap} (${route.plate}) está sorteado para a Blitz de Refugo e o processo físico de Blitz ainda NÃO foi realizado.\n\nNão é permitido dar baixa direta sem executar a Blitz. Caso o veículo tenha pernoitado, clique em "+ Pernoite" e sorteie ou marque outro veículo sem pernoite.`
+                                      );
+                                      return;
+                                    }
+                                  }
+
                                   const confirmMsg = route.discrepancyObservation
                                     ? `ATENÇÃO CRÍTICA: O Monitoramento reportou uma divergência para este mapa:\n\n"${route.discrepancyObservation}"\n\nTem certeza absoluta de que deseja dar BAIXA DIRETA e FECHAR o mapa ${route.routeMap} mesmo assim?`
                                     : `Você tem certeza de que deseja realizar a BAIXA DIRETA no mapa ${route.routeMap}?\n\nEsta ação encerrará o mapa imediatamente no sistema sem exigir conferência de pátio ou auditoria física. Confirma?`;
@@ -9200,6 +9598,8 @@ export default function FiscalView({
                             const isConferindo = route.status === 'conferindo';
                             const isEmAnalise = route.status === 'em_analise';
                             const isReconferir = route.status === 'reconferir';
+                            const workingPernoiteKeys = buildActivePernoiteKeys(workingRoutes, returnForecasts, audits);
+                            const isWorkPernoite = isRoutePernoiteActive(route, workingPernoiteKeys);
 
                             let badgeColor = "bg-red-100 text-red-800 border-red-200";
                             let statusText = "Pendente";
@@ -9216,15 +9616,20 @@ export default function FiscalView({
 
                             return (
                               <div key={route.id} className={`p-3 rounded-xl border space-y-2 text-xxs transition-all ${
-                                route.isPernoite 
-                                  ? 'bg-purple-50/70 border-purple-300 ring-1 ring-purple-200' 
+                                isWorkPernoite
+                                  ? 'bg-purple-50/70 border-purple-300 ring-1 ring-purple-200'
                                   : 'bg-slate-50/60 border-slate-200'
                               }`}>
-                                <div className="flex justify-between items-start">
+                                <div className="flex justify-between items-start gap-2">
                                   <div>
-                                    <div className="flex items-center space-x-2">
+                                    <div className="flex items-center space-x-2 flex-wrap">
                                       <span className="font-extrabold text-slate-900 font-sans block text-sm">{route.routeMap}</span>
-                                      {route.isPernoite && (
+                                      {route.isBlitz && !isWorkPernoite && (
+                                        <span className="bg-red-600 text-white text-[8px] font-extrabold px-1.5 py-0.5 rounded uppercase">
+                                          ⚡ BLITZ
+                                        </span>
+                                      )}
+                                      {isWorkPernoite && (
                                         <span className="bg-purple-100 text-purple-800 text-[8px] font-extrabold px-1.5 py-0.5 rounded border border-purple-300 flex items-center space-x-0.5">
                                           <Moon className="h-2.5 w-2.5 text-purple-600 fill-purple-600" />
                                           <span>PERNOITE</span>
@@ -9236,25 +9641,44 @@ export default function FiscalView({
                                       <span className="text-[9px] text-slate-500 font-mono block">Data Rota: {route.routeDate ? new Date(route.routeDate + 'T00:00:00').toLocaleDateString('pt-BR') : 'N/A'}</span>
                                     </div>
                                   </div>
-                                  <div className="flex items-center space-x-1.5">
+                                  <div className="flex flex-wrap items-center justify-end gap-1">
                                     <span className={`text-[8px] font-bold uppercase px-1.5 py-0.5 rounded border ${badgeColor}`}>
                                       {statusText}
                                     </span>
                                     <button
                                       type="button"
+                                      disabled={isWorkPernoite}
                                       onClick={(e) => {
                                         e.stopPropagation();
-                                        handleTogglePernoite({ routeMap: route.routeMap, plate: route.plate, isPernoite: route.isPernoite });
+                                        handleToggleRouteBlitz(route);
+                                      }}
+                                      className={`text-[9px] font-bold px-2 py-0.5 rounded transition-all flex items-center space-x-1 border ${
+                                        isWorkPernoite
+                                          ? 'bg-slate-100 text-slate-400 border-slate-200 cursor-not-allowed'
+                                          : route.isBlitz
+                                            ? 'bg-red-600 hover:bg-red-700 text-white border-red-700 shadow-xs cursor-pointer'
+                                            : 'bg-white hover:bg-red-50 text-slate-600 hover:text-red-700 border-slate-200 hover:border-red-300 cursor-pointer'
+                                      }`}
+                                      title={isWorkPernoite ? 'Veículo em pernoite não pode receber Blitz' : route.isBlitz ? 'Remover Blitz deste veículo' : 'Marcar este veículo na Blitz'}
+                                    >
+                                      <Zap className={`h-3 w-3 ${route.isBlitz && !isWorkPernoite ? 'text-white fill-white' : 'text-amber-500'}`} />
+                                      <span>{isWorkPernoite ? 'Sem Blitz' : route.isBlitz ? 'Blitz' : '+ Blitz'}</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        handleTogglePernoite({ routeMap: route.routeMap, plate: route.plate, isPernoite: isWorkPernoite });
                                       }}
                                       className={`text-[9px] font-bold px-2 py-0.5 rounded transition-all flex items-center space-x-1 cursor-pointer border ${
-                                        route.isPernoite
+                                        isWorkPernoite
                                           ? 'bg-purple-600 hover:bg-purple-700 text-white border-purple-700 shadow-xs'
                                           : 'bg-white hover:bg-purple-50 text-slate-600 hover:text-purple-700 border-slate-200 hover:border-purple-300'
                                       }`}
-                                      title={route.isPernoite ? "Desmarcar pernoite (veículo volta para o indicador normal)" : "Marcar veículo como Pernoite"}
+                                      title={isWorkPernoite ? "Desmarcar pernoite (veículo volta para o indicador normal)" : "Marcar veículo como Pernoite"}
                                     >
-                                      <Moon className={`h-3 w-3 ${route.isPernoite ? 'text-white fill-white' : 'text-slate-400'}`} />
-                                      <span>{route.isPernoite ? 'Pernoite' : '+ Pernoite'}</span>
+                                      <Moon className={`h-3 w-3 ${isWorkPernoite ? 'text-white fill-white' : 'text-slate-400'}`} />
+                                      <span>{isWorkPernoite ? 'Pernoite' : '+ Pernoite'}</span>
                                     </button>
                                     <button
                                       type="button"
@@ -13987,8 +14411,9 @@ export default function FiscalView({
                 <button
                   type="button"
                   onClick={() => {
+                    const nextP = !activeSession.isPernoite;
                     handleTogglePernoite({ routeMap: activeSession.routeMap, plate: activeSession.plate, isPernoite: activeSession.isPernoite });
-                    setActiveSession(prev => prev ? ({ ...prev, isPernoite: !prev.isPernoite }) : null);
+                    setActiveSession(prev => prev ? ({ ...prev, isPernoite: nextP, isBlitz: nextP ? false : prev.isBlitz }) : null);
                   }}
                   className={`px-3 py-1 rounded-lg text-xs font-bold transition-all flex items-center space-x-1.5 border cursor-pointer ${
                     activeSession.isPernoite
@@ -14017,6 +14442,36 @@ export default function FiscalView({
               </span>
             </div>
           </div>
+
+          {/* BLITZ COMPLIANCE BANNER IF ACTIVE BLITZ WAS NOT EXECUTED YET */}
+          {(() => {
+            const normAct = normalizeMapCode(activeSession.routeMap).toUpperCase();
+            const memMaps = (activeSession.unifiedMaps && activeSession.unifiedMaps.length > 0)
+              ? activeSession.unifiedMaps.map(m => normalizeMapCode(m).toUpperCase())
+              : activeSession.routeMap.split('+').map(m => normalizeMapCode(m).toUpperCase());
+            const matchedBlitzRoute = importedRoutes.find(r =>
+              r.isBlitz && !r.isPernoite && (normalizeMapCode(r.routeMap).toUpperCase() === normAct || memMaps.includes(normalizeMapCode(r.routeMap).toUpperCase()))
+            );
+            const isSessionBlitz = Boolean(!activeSession.isPernoite && (activeSession.isBlitz || matchedBlitzRoute));
+            const totalRef = (activeSession.refugos || []).reduce((s, r) => s + (Number(r.qty) || 0), 0);
+            const blitzDone = activeSession.blitzBoxesChecked !== undefined && totalRef > 0;
+            if (isSessionBlitz && !blitzDone) {
+              return (
+                <div className="bg-rose-50 border-2 border-rose-400 rounded-xl p-4 flex items-start space-x-3 text-rose-950 shadow-sm">
+                  <AlertCircle className="h-5 w-5 text-rose-600 shrink-0 mt-0.5" />
+                  <div className="space-y-1 text-xs">
+                    <strong className="uppercase block font-black text-rose-800">
+                      ⚡ BLITZ DE REFUGO PENDENTE DE EXECUÇÃO NESTE MAPA
+                    </strong>
+                    <p>
+                      Este veículo foi sorteado para Blitz de Refugo, mas o processo completo de Blitz ({activeSession.blitzBoxesChecked === undefined ? 'caixas vistoriadas não confirmadas' : 'refugos não apontados'}) ainda não foi concluído pelo conferente. A baixa fiscal fica bloqueada até a realização da Blitz via Reconferência Física (ou marcação como Pernoite).
+                    </p>
+                  </div>
+                </div>
+              );
+            }
+            return null;
+          })()}
 
           {/* WARNING BANNER ABOUT MONITORAMENTO DISCREPANCY OBSERVATION */}
           {(() => {

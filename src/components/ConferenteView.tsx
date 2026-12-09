@@ -827,17 +827,29 @@ export default function ConferenteView({
   // Determine whether the active session is under Blitz de Refugo
   const isActiveSessionBlitz = useMemo(() => {
     if (!activeSession) return false;
-    if (activeSession.isBlitz) return true;
     const sessionMapNorm = normalizeMapCode(activeSession.routeMap || '').toUpperCase();
     const memberMaps = (activeSession.unifiedMaps && activeSession.unifiedMaps.length > 0)
       ? activeSession.unifiedMaps.map(m => normalizeMapCode(m).toUpperCase())
-      : (activeSession.routeMap || '').split('+').map(m => normalizeMapCode(m).toUpperCase());
-    return (importedRoutes || []).some(r => {
-      if (!r || !r.isBlitz) return false;
+      : (activeSession.routeMap || '').split('+').map(m => normalizeMapCode(m).toUpperCase()).filter(Boolean);
+    const sessionDate = activeSession.routeDate || activeSession.arrivalDate || activeSession.startTime?.split('T')[0];
+
+    const matchingRoutes = (importedRoutes || []).filter(r => {
+      if (!r) return false;
       const rNorm = normalizeMapCode(r.routeMap).toUpperCase();
       return rNorm === sessionMapNorm || memberMaps.includes(rNorm);
     });
-  }, [activeSession?.id, activeSession?.isBlitz, activeSession?.routeMap, activeSession?.unifiedMaps, importedRoutes]);
+    const dateMatchedRoutes = sessionDate
+      ? matchingRoutes.filter(r => !r.routeDate || r.routeDate === sessionDate)
+      : matchingRoutes;
+    const effectiveRoutes = dateMatchedRoutes.length > 0 ? dateMatchedRoutes : matchingRoutes;
+
+    const routeMarkedPernoite = effectiveRoutes.some(r => r.isPernoite);
+    if ((activeSession.isPernoite || routeMarkedPernoite) && activeSession.blitzBoxesChecked === undefined) {
+      return false;
+    }
+    if (activeSession.isBlitz) return true;
+    return effectiveRoutes.some(r => !!r.isBlitz && !r.isPernoite);
+  }, [activeSession?.id, activeSession?.isBlitz, activeSession?.isPernoite, activeSession?.blitzBoxesChecked, activeSession?.routeMap, activeSession?.unifiedMaps, activeSession?.routeDate, activeSession?.arrivalDate, activeSession?.startTime, importedRoutes]);
 
   const totalSessionRefugoQty = useMemo(() => {
     if (!activeSession?.refugos) return 0;
@@ -1074,10 +1086,30 @@ export default function ConferenteView({
 
     const nowStr = new Date().toISOString();
     
+    const auditMapNorm = normalizeMapCode(latestAudit.routeMap || '').toUpperCase();
+    const auditMemberMaps = (latestAudit.unifiedMaps && latestAudit.unifiedMaps.length > 0)
+      ? latestAudit.unifiedMaps.map(m => normalizeMapCode(m).toUpperCase())
+      : (latestAudit.routeMap || '').split('+').map(m => normalizeMapCode(m).toUpperCase()).filter(Boolean);
+    const auditDate = latestAudit.routeDate || latestAudit.arrivalDate || latestAudit.startTime?.split('T')[0];
+    const matchedRoutesForAudit = (importedRoutes || []).filter(r => {
+      const rNorm = normalizeMapCode(r.routeMap).toUpperCase();
+      return rNorm === auditMapNorm || auditMemberMaps.includes(rNorm);
+    });
+    const dateMatchedForAudit = auditDate
+      ? matchedRoutesForAudit.filter(r => !r.routeDate || r.routeDate === auditDate)
+      : matchedRoutesForAudit;
+    const effectiveAuditRoutes = dateMatchedForAudit.length > 0 ? dateMatchedForAudit : matchedRoutesForAudit;
+    const anyRoutePernoite = Boolean(latestAudit.isPernoite || effectiveAuditRoutes.some(r => r.isPernoite));
+    const anyRouteBlitz = effectiveAuditRoutes.some(r => !!r.isBlitz && !r.isPernoite);
+    const effectiveIsBlitz = (anyRoutePernoite && latestAudit.blitzBoxesChecked === undefined)
+      ? false
+      : Boolean(latestAudit.isBlitz || anyRouteBlitz);
+
     // Ensure exchanges are populated
     let initialExchanges = latestAudit.exchanges;
     if (!initialExchanges || initialExchanges.length === 0) {
-      const matchingRoute = importedRoutes.find(r => r.routeMap.toUpperCase() === latestAudit.routeMap.trim().toUpperCase());
+      const matchingRoute = effectiveAuditRoutes.find(r => r.exchanges && r.exchanges.length > 0)
+        || importedRoutes.find(r => r.routeMap.toUpperCase() === latestAudit.routeMap.trim().toUpperCase());
       if (matchingRoute && matchingRoute.exchanges && matchingRoute.exchanges.length > 0) {
         initialExchanges = matchingRoute.exchanges;
       } else {
@@ -1124,6 +1156,7 @@ export default function ConferenteView({
     // If already suspended, don't start ticking. Else, tick starting now.
     const updatedSession: AuditSession = {
       ...latestAudit,
+      isBlitz: effectiveIsBlitz,
       items: initialItems,
       status: isReopeningFlow && (latestAudit.status === 'finalizado_ok' || latestAudit.status === 'finalizado_divergente') ? 'em_aberto' : latestAudit.status,
       reopened: isReopeningFlow ? true : latestAudit.reopened,
@@ -1674,6 +1707,10 @@ export default function ConferenteView({
       }
     }
 
+    const nonFinalMatchingRoutes = matchingRoutesForDate.filter(r => r.status !== 'fechado');
+    const candidateBlitzRoutes = nonFinalMatchingRoutes.length > 0 ? nonFinalMatchingRoutes : matchingRoutesForDate;
+    const isBlitzRoute = candidateBlitzRoutes.some(r => !!r.isBlitz && !r.isPernoite);
+
     const nowStr = new Date().toISOString();
     let sessionToActivate: AuditSession;
 
@@ -1732,6 +1769,7 @@ export default function ConferenteView({
 
       sessionToActivate = {
         ...existingMemberAudit,
+        isBlitz: Boolean(existingMemberAudit.isBlitz || otherMemberAudits.some(oma => oma.isBlitz) || isBlitzRoute),
         items: mergedItems,
         assets: mergedAssets,
         routeMap: finalRouteMap,
@@ -1798,14 +1836,6 @@ export default function ConferenteView({
         onSaveImportedRoutes(updatedRoutesList);
       }
     } else {
-      const isBlitzRoute = targetMapsUpper.some(m => {
-        const normM = normalizeMapCode(m).toUpperCase();
-        const r = (importedRoutes || []).find(route =>
-          route.routeMap.toUpperCase() === m || normalizeMapCode(route.routeMap).toUpperCase() === normM
-        );
-        return r?.isBlitz;
-      });
-
       const routeHelperNameFallback = matchingRoutesForDate.find(r => r.helperName)?.helperName?.trim().toUpperCase();
       const newSession: AuditSession = {
         id: 'aud_' + Date.now(),
@@ -2126,7 +2156,8 @@ export default function ConferenteView({
     const asset = activeSession.assets.find(a => a.assetId === assetId);
     if (!asset) return;
     
-    // Filter out existing refugo for this asset
+    // Filter out existing refugo for this asset while preserving attached photo metadata
+    const existingRefugo = (activeSession.refugos || []).find(r => r.assetId === assetId);
     const otherRefugos = (activeSession.refugos || []).filter(r => r.assetId !== assetId);
     
     let updatedRefugos = [...otherRefugos];
@@ -2134,11 +2165,13 @@ export default function ConferenteView({
     if (qty > 0) {
       // If qty > 0, we add or update it
       updatedRefugos.push({
-        id: 'ref_' + assetId,
+        id: existingRefugo?.id || ('ref_' + assetId),
         assetId: assetId,
         assetName: asset.assetName,
         qty: qty,
-        reason: reasonVal as any
+        reason: reasonVal as any,
+        ...(existingRefugo?.photoId ? { photoId: existingRefugo.photoId } : {}),
+        ...(existingRefugo?.photoUrl ? { photoUrl: existingRefugo.photoUrl } : {}),
       });
     }
     
@@ -2462,9 +2495,6 @@ export default function ConferenteView({
       const now = new Date().toISOString();
       const nextStatus = isReconferindo ? 'recontagem_finalizada' : 'conferido_fisico';
       const actionText = isReconferindo ? 'Reconferência Física Finalizada' : 'Conferência Física Finalizada';
-      const detailsText = isReconferindo 
-        ? `Re-conferido com ${sessionPhotos.length} fotos salvas como prova.` 
-        : 'Aguardando validação fiscal';
 
       let finalDurationMs = activeSession.totalCountingDurationMs || 0;
       if (!activeSession.isSuspended && activeSession.lastTimerStart) {
@@ -2496,6 +2526,13 @@ export default function ConferenteView({
         }
       }
 
+      const refugosTotal = updatedRefugos.reduce((sum, r) => sum + (Number(r.qty) || 0), 0);
+      const detailsText = isReconferindo 
+        ? `Re-conferido com ${sessionPhotos.length} fotos salvas como prova.${isActiveSessionBlitz ? ` Blitz de Refugo (${refugosTotal} un refugadas).` : ''}` 
+        : isActiveSessionBlitz
+          ? `Aguardando validação fiscal. Blitz de Refugo (${refugosTotal} un refugadas).`
+          : 'Aguardando validação fiscal';
+
       const wasReopenedFlow = Boolean(
         activeSession.reopened ||
         activeSession.reopeningRequested ||
@@ -2507,6 +2544,8 @@ export default function ConferenteView({
 
       const updatedSession: AuditSession = {
         ...activeSession,
+        isBlitz: isActiveSessionBlitz ? true : activeSession.isBlitz,
+        blitzAvariasFound: isActiveSessionBlitz ? refugosTotal : activeSession.blitzAvariasFound,
         items: getMergedFinalItems(activeSession),
         status: nextStatus,
         reopened: wasReopenedFlow ? true : activeSession.reopened,
@@ -3179,7 +3218,7 @@ export default function ConferenteView({
           driverName: effectiveDriverName,
           helperName: effectiveHelperName,
           status: effectiveStatus,
-          isBlitz: !!route.isBlitz,
+          isBlitz: !!route.isBlitz && !isPernoite,
           reopeningRequested: isReopeningReq,
           audit: matchingAudit,
           descarregamentoStatus: isPernoite ? 'PERNOITE' : descStatus,
@@ -3214,7 +3253,8 @@ export default function ConferenteView({
         }
 
         const matchingRoute = importedByMapUpper.get(auditMapUpper);
-        const isRouteBlitz = audit.isBlitz || matchingRoute?.isBlitz || false;
+        const isPernoite = audit.isPernoite || matchingRoute?.isPernoite || false;
+        const isRouteBlitz = !isPernoite && (audit.isBlitz || matchingRoute?.isBlitz || false);
 
         // Status de descarregamento estritamente condicionado ao registro do empilhador
         const isDesc = audit.descarregamentoStatus === 'DESCARREGADO' || 
@@ -3230,7 +3270,6 @@ export default function ConferenteView({
         );
 
         const descStatus = isDesc ? 'DESCARREGADO' : isEmDesc ? 'EM_DESCARGA' : 'AGUARDANDO_DESCARGA';
-        const isPernoite = audit.isPernoite || matchingRoute?.isPernoite || false;
         const dock = audit.dock || matchingRoute?.dock;
         const empName = audit.empilhadorName || matchingRoute?.empilhadorName;
         const unTime = audit.unloadingEndTime || matchingRoute?.unloadingEndTime || audit.unloadingStartTime || matchingRoute?.unloadingStartTime;
@@ -4002,7 +4041,7 @@ export default function ConferenteView({
                               )}
                               <span className="font-extrabold text-sm tracking-tight text-slate-900 truncate">{route.routeMap}</span>
                               <span className="text-[10px] font-mono font-bold text-slate-600 bg-white/80 border border-slate-300/80 px-1.5 py-0.5 rounded shrink-0">({route.plate})</span>
-                              {route.isBlitz && (
+                              {route.isBlitz && !route.isPernoite && (
                                 <span className="bg-red-600 text-white text-[8px] font-extrabold px-1.5 py-0.5 rounded uppercase tracking-wider animate-pulse flex items-center gap-0.5 shrink-0">
                                   ⚡ Blitz
                                 </span>

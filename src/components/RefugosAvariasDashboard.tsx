@@ -30,14 +30,23 @@ import {
 } from '../types';
 import { ImageDB, PhotoRecord } from '../imageDb';
 import {
+  CollaboratorRankingSortMode,
   computeAuditAssetShortages,
   computeRefugoAnalytics,
+  GlobalPersonRefugoItem,
+  isOfficiallyRegisteredDriver,
   RefugoOriginFilter,
   VehicleRankingSortMode,
   VehicleRefugoRankItem
 } from '../utils/refugoAnalytics';
 
-export type RefugosSubTab = 'visao_geral' | 'ranking_veiculos' | 'blitz_tracking' | 'evidencias_historico';
+export type RefugosSubTab =
+  | 'visao_geral'
+  | 'ranking_colaboradores'
+  | 'ranking_veiculos'
+  | 'blitz_tracking'
+  | 'evidencias_historico'
+  | 'refugo_por_mapa';
 
 interface RefugosAvariasDashboardProps {
   audits: AuditSession[];
@@ -235,6 +244,12 @@ export default function RefugosAvariasDashboard({
   const [teamFilterCriticalOnly, setTeamFilterCriticalOnly] = useState<boolean>(true);
   const [onlyMeasuredVehicles, setOnlyMeasuredVehicles] = useState<boolean>(false);
 
+  // Collaborator ranking controls
+  const [collabRoleFilter, setCollabRoleFilter] = useState<'ambos' | 'MOTORISTA' | 'AJUDANTE'>('ambos');
+  const [collabSortMode, setCollabSortMode] = useState<CollaboratorRankingSortMode>('maior_indice');
+  const [onlyMeasuredCollabs, setOnlyMeasuredCollabs] = useState<boolean>(false);
+  const [expandedCollabKeys, setExpandedCollabKeys] = useState<Record<string, boolean>>({});
+
   const summary = useMemo(
     () =>
       computeRefugoAnalytics({
@@ -308,6 +323,40 @@ export default function RefugosAvariasDashboard({
     });
   }, [summary.helperRanking, summary.criticalVehiclePlates, teamFilterCriticalOnly]);
 
+  const sortCollaborators = React.useCallback(
+    (list: GlobalPersonRefugoItem[]): GlobalPersonRefugoItem[] => {
+      const base = onlyMeasuredCollabs ? list.filter(p => p.measuredVolume > 0) : list;
+      return [...base].sort((a, b) => {
+        if (collabSortMode === 'maior_indice') {
+          const aRate = a.refugoRatePct ?? -1;
+          const bRate = b.refugoRatePct ?? -1;
+          if (bRate !== aRate) return bRate - aRate;
+          return b.totalRefugoQty - a.totalRefugoQty;
+        }
+        if (collabSortMode === 'maior_participacao') {
+          if (b.shareOfTotalPct !== a.shareOfTotalPct) return b.shareOfTotalPct - a.shareOfTotalPct;
+          return b.totalRefugoQty - a.totalRefugoQty;
+        }
+        if (collabSortMode === 'maior_incidencia') {
+          if (b.tripsWithRefugo !== a.tripsWithRefugo) return b.tripsWithRefugo - a.tripsWithRefugo;
+          return b.totalRefugoQty - a.totalRefugoQty;
+        }
+        return b.totalRefugoQty - a.totalRefugoQty;
+      });
+    },
+    [collabSortMode, onlyMeasuredCollabs]
+  );
+
+  const sortedCollabDrivers = useMemo(
+    () => sortCollaborators(summary.driverRanking),
+    [summary.driverRanking, sortCollaborators]
+  );
+
+  const sortedCollabHelpers = useMemo(
+    () => sortCollaborators(summary.helperRanking),
+    [summary.helperRanking, sortCollaborators]
+  );
+
   const blitzRecordsList = useMemo(() => {
     const all: Array<{
       id: string;
@@ -325,7 +374,7 @@ export default function RefugosAvariasDashboard({
 
     summary.vehicleRanking.forEach(v => {
       v.records
-        .filter(r => r.isBlitz)
+        .filter(r => r.isBlitz && r.isBlitzExecuted !== false)
         .forEach(r => {
           const auditMatch = audits.find(a => a.id === r.id);
           all.push({
@@ -409,6 +458,73 @@ export default function RefugosAvariasDashboard({
     URL.revokeObjectURL(url);
   };
 
+  const handleExportCollaboratorsCsv = () => {
+    const headers = [
+      'Posicao_Na_Funcao',
+      'Funcao',
+      'Nome',
+      'Matricula_ID',
+      'Indice_Refugo_Pct',
+      'Participacao_Total_Pct',
+      'Refugos_Apontados_Un',
+      'Faltas_Ativos_Giro_Un',
+      'Total_Refugo_Com_Faltas_Un',
+      'Volume_AG_Auditado_Un',
+      'Viagens_Com_Refugo',
+      'Total_Viagens',
+      'Incidencia_Pct',
+      'Principal_Motivo',
+      'Placas_Operadas'
+    ];
+
+    const selectedLists: GlobalPersonRefugoItem[] = [
+      ...(collabRoleFilter !== 'AJUDANTE' ? sortedCollabDrivers : []),
+      ...(collabRoleFilter !== 'MOTORISTA' ? sortedCollabHelpers : [])
+    ];
+
+    let driverPos = 0;
+    let helperPos = 0;
+
+    const rows = selectedLists.map(p => {
+      const pos = p.role === 'MOTORISTA' ? ++driverPos : ++helperPos;
+      const rateStr = p.refugoRatePct !== null ? p.refugoRatePct.toFixed(2).replace('.', ',') + '%' : 'Sem Vol. AG';
+      const shareStr = p.shareOfTotalPct.toFixed(2).replace('.', ',') + '%';
+      const incStr = p.incidenceRatePct.toFixed(1).replace('.', ',') + '%';
+      const platesStr = p.platesList
+        .map(pl => `${pl.plate} (${pl.refugoQty} un${pl.refugoRatePct !== null ? ` - ${pl.refugoRatePct.toFixed(2).replace('.', ',')}%` : ''})`)
+        .join(' | ');
+
+      return [
+        String(pos),
+        p.role,
+        `"${p.name.replace(/"/g, '""')}"`,
+        p.id,
+        rateStr,
+        shareStr,
+        String(p.pointedRefugoQty),
+        String(p.assetShortageQty),
+        String(p.totalRefugoQty),
+        String(p.measuredVolume),
+        String(p.tripsWithRefugo),
+        String(p.totalTrips),
+        incStr,
+        `"${p.topReason.replace(/"/g, '""')}"`,
+        `"${platesStr.replace(/"/g, '""')}"`
+      ].join(';');
+    });
+
+    const csv = '\uFEFF' + [headers.join(';'), ...rows].join('\n');
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `ranking_refugo_colaboradores_${new Date().toISOString().split('T')[0]}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  };
+
   return (
     <div className="space-y-6" id="gestor_refugos_dashboard">
       {/* HERO / KPI SUMMARY */}
@@ -451,20 +567,33 @@ export default function RefugosAvariasDashboard({
           </div>
 
           <div className="bg-slate-800/90 p-4 rounded-xl border border-amber-500/30">
-            <span className="text-[10px] text-amber-400 font-mono uppercase block font-bold">Índice de Refugo Geral (% A.G.)</span>
+            <span className="text-[10px] text-amber-400 font-mono uppercase block font-bold">Índice de Refugo Geral (Média Conf.)</span>
             <span className="text-2xl sm:text-3xl font-sans font-extrabold text-amber-400 block mt-1">
               {summary.globalRefugoIndexPct.toFixed(2)}%
             </span>
             <div className="text-[10px] text-slate-400 mt-1.5 font-mono space-y-0.5">
-              <div>{summary.measuredRefugos.toLocaleString('pt-BR')} un / {summary.totalMeasuredVolume.toLocaleString('pt-BR')} un A.G.</div>
-              <div className="text-slate-500">Sem faltas A.G.: {summary.globalPointedOnlyIndexPct.toFixed(2)}%</div>
+              <div>
+                Média de <strong className="text-slate-200">{summary.eligibleMeasuredCount}</strong> conf. (Blitz ou c/ Refugo/Falta)
+              </div>
+              <div>
+                {summary.measuredRefugos.toLocaleString('pt-BR')} un / {summary.totalMeasuredVolume.toLocaleString('pt-BR')} un A.G. ({summary.globalWeightedIndexPct.toFixed(2)}% pond.)
+              </div>
+              <div className="text-slate-500">
+                Sem faltas A.G.: {summary.globalPointedOnlyIndexPct.toFixed(2)}%
+                {summary.blitzRgbVolume > 0 && (
+                  <> • Blitz RGB: <strong className="text-amber-300">{summary.blitzRgbIndexPct.toFixed(2)}%</strong></>
+                )}
+              </div>
             </div>
           </div>
 
           <div className="bg-slate-800/90 p-4 rounded-xl border border-indigo-500/30">
-            <span className="text-[10px] text-indigo-300 font-mono uppercase block font-bold">Blitz de Refugo</span>
+            <span className="text-[10px] text-indigo-300 font-mono uppercase block font-bold">Blitz de Refugo (Cumprimento)</span>
             <span className="text-2xl sm:text-3xl font-sans font-extrabold text-indigo-300 block mt-1">
-              {summary.blitzCount} <span className="text-xs text-slate-400 font-normal">realizadas</span>
+              {summary.blitzCount}{' '}
+              <span className="text-xs text-slate-400 font-normal">
+                {summary.blitzDrawnCount > 0 ? `/ ${summary.blitzDrawnCount} sorteadas` : 'realizadas'}
+              </span>
             </span>
             <div className="text-[10px] text-slate-400 mt-1.5 font-mono">
               Vistoriadas: <strong className="text-indigo-200">{summary.blitzBoxesChecked} cx</strong> • Avarias: <strong className="text-red-300">{summary.blitzAvariasFound} un</strong>
@@ -605,19 +734,40 @@ export default function RefugosAvariasDashboard({
 
         <button
           type="button"
+          onClick={() => setSubTab('ranking_colaboradores')}
+          id="btn_guia_ranking_colaboradores_refugo"
+          className={`px-4 py-2 rounded-xl font-sans font-bold text-xs flex items-center gap-2 transition cursor-pointer ${
+            currentSubTab === 'ranking_colaboradores'
+              ? 'bg-red-600 text-white shadow-sm'
+              : 'bg-white border border-red-200 text-red-700 hover:bg-red-50'
+          }`}
+        >
+          <Users className="h-4 w-4" />
+          <span>Ranking por Colaboradores</span>
+          <span
+            className={`text-[10px] px-1.5 py-0.5 rounded-md font-mono font-extrabold ${
+              currentSubTab === 'ranking_colaboradores' ? 'bg-red-800 text-white' : 'bg-red-100 text-red-800'
+            }`}
+          >
+            {summary.driversWithRefugoCount + summary.helpersWithRefugoCount}
+          </span>
+        </button>
+
+        <button
+          type="button"
           onClick={() => setSubTab('ranking_veiculos')}
           id="btn_guia_ranking_veiculos_refugo"
           className={`px-4 py-2 rounded-xl font-sans font-bold text-xs flex items-center gap-2 transition cursor-pointer ${
             currentSubTab === 'ranking_veiculos'
-              ? 'bg-red-600 text-white shadow-sm'
-              : 'bg-white border border-red-200 text-red-700 hover:bg-red-50'
+              ? 'bg-slate-900 text-white shadow-sm'
+              : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-50'
           }`}
         >
           <Truck className="h-4 w-4" />
           <span>Ranking de Veículos (% Refugo) & Equipes</span>
           <span
             className={`text-[10px] px-1.5 py-0.5 rounded-md font-mono font-extrabold ${
-              currentSubTab === 'ranking_veiculos' ? 'bg-red-800 text-white' : 'bg-red-100 text-red-800'
+              currentSubTab === 'ranking_veiculos' ? 'bg-slate-700 text-white' : 'bg-slate-100 text-slate-700'
             }`}
           >
             {summary.vehiclesWithRefugoCount}
@@ -661,6 +811,26 @@ export default function RefugosAvariasDashboard({
             }`}
           >
             {summary.filteredAuditsWithRefugos.length}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setSubTab('refugo_por_mapa')}
+          className={`px-4 py-2 rounded-xl font-sans font-bold text-xs flex items-center gap-2 transition cursor-pointer ${
+            currentSubTab === 'refugo_por_mapa'
+              ? 'bg-amber-600 text-white shadow-sm'
+              : 'bg-white border border-amber-200 text-amber-700 hover:bg-amber-50'
+          }`}
+        >
+          <FileSpreadsheet className="h-4 w-4" />
+          <span>Refugo por Mapa & Colaboradores</span>
+          <span
+            className={`text-[10px] px-1.5 py-0.5 rounded-md font-mono font-extrabold ${
+              currentSubTab === 'refugo_por_mapa' ? 'bg-amber-800 text-white' : 'bg-amber-100 text-amber-800'
+            }`}
+          >
+            {summary.mapRanking.length}
           </span>
         </button>
       </div>
@@ -842,6 +1012,700 @@ export default function RefugosAvariasDashboard({
               </div>
             )}
           </div>
+
+          {/* Resumo Rápido: Top Motoristas e Ajudantes com Maior Refugo */}
+          <div className="bg-white rounded-2xl border border-slate-200 shadow-xs p-6 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-3">
+              <div>
+                <h3 className="font-sans font-bold text-slate-900 text-sm uppercase flex items-center gap-2">
+                  <Users className="h-4 w-4 text-indigo-600" />
+                  <span>Top Colaboradores com Maior Refugo (Motoristas & Ajudantes)</span>
+                </h3>
+                <p className="text-xxs text-slate-400 mt-0.5">
+                  Prévia dos profissionais com maior índice percentual e volume de refugo (incluindo faltas de A.G.).
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSubTab('ranking_colaboradores')}
+                className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs px-3.5 py-2 rounded-xl flex items-center gap-1.5 transition cursor-pointer shrink-0"
+              >
+                <Award className="h-3.5 w-3.5" />
+                <span>Abrir Ranking por Colaboradores</span>
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              <div className="bg-slate-50/60 border border-slate-200/80 rounded-xl p-4 space-y-2.5">
+                <span className="text-[11px] font-bold uppercase text-red-700 flex items-center gap-1.5">
+                  <UserCheck className="h-3.5 w-3.5" />
+                  <span>Top Motoristas ({summary.driverRanking.length})</span>
+                </span>
+                {summary.driverRanking.slice(0, 4).map((drv, idx) => (
+                  <div key={drv.key} className="bg-white p-2.5 rounded-lg border border-slate-200 flex items-center justify-between text-xs">
+                    <div className="min-w-0 pr-2">
+                      <span className="font-mono text-[10px] font-bold text-slate-400 mr-1.5">#{idx + 1}</span>
+                      <span className="font-bold text-slate-800 truncate">{drv.name}</span>
+                      <span className="block text-[10px] text-slate-400 font-mono truncate">
+                        {drv.platesList.map(p => p.plate).join(', ')}
+                      </span>
+                    </div>
+                    <div className="text-right font-mono shrink-0">
+                      <strong className="text-red-600 block">
+                        {drv.refugoRatePct !== null ? `${drv.refugoRatePct.toFixed(2)}%` : `${drv.shareOfTotalPct.toFixed(1)}% part.`}
+                      </strong>
+                      <span className="text-[10px] text-slate-500">{drv.totalRefugoQty} un</span>
+                    </div>
+                  </div>
+                ))}
+                {summary.driverRanking.length === 0 && (
+                  <p className="text-xs text-slate-400 italic py-4 text-center">Nenhum motorista com refugo.</p>
+                )}
+              </div>
+
+              <div className="bg-slate-50/60 border border-slate-200/80 rounded-xl p-4 space-y-2.5">
+                <span className="text-[11px] font-bold uppercase text-indigo-700 flex items-center gap-1.5">
+                  <Users className="h-3.5 w-3.5" />
+                  <span>Top Ajudantes ({summary.helperRanking.length})</span>
+                </span>
+                {summary.helperRanking.slice(0, 4).map((hlp, idx) => (
+                  <div key={hlp.key} className="bg-white p-2.5 rounded-lg border border-slate-200 flex items-center justify-between text-xs">
+                    <div className="min-w-0 pr-2">
+                      <span className="font-mono text-[10px] font-bold text-slate-400 mr-1.5">#{idx + 1}</span>
+                      <span className="font-bold text-slate-800 truncate">{hlp.name}</span>
+                      <span className="block text-[10px] text-slate-400 font-mono truncate">
+                        {hlp.platesList.map(p => p.plate).join(', ')}
+                      </span>
+                    </div>
+                    <div className="text-right font-mono shrink-0">
+                      <strong className="text-indigo-700 block">
+                        {hlp.refugoRatePct !== null ? `${hlp.refugoRatePct.toFixed(2)}%` : `${hlp.shareOfTotalPct.toFixed(1)}% part.`}
+                      </strong>
+                      <span className="text-[10px] text-slate-500">{hlp.totalRefugoQty} un</span>
+                    </div>
+                  </div>
+                ))}
+                {summary.helperRanking.length === 0 && (
+                  <p className="text-xs text-slate-400 italic py-4 text-center">Nenhum ajudante com refugo.</p>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* TAB: RANKING POR COLABORADORES (MOTORISTAS & AJUDANTES) */}
+      {currentSubTab === 'ranking_colaboradores' && (
+        <div className="space-y-6" id="guia_ranking_colaboradores_refugo">
+          {/* Controls bar */}
+          <div className="bg-white rounded-2xl border border-slate-200 shadow-xs p-4 space-y-3">
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+              <div>
+                <h3 className="font-sans font-bold text-slate-900 text-sm sm:text-base uppercase flex items-center gap-2">
+                  <Users className="h-4.5 w-4.5 text-red-600" />
+                  <span>Ranking por Colaboradores — Motoristas e Ajudantes</span>
+                </h3>
+                <p className="text-xxs text-slate-500 mt-0.5">
+                  Índice calculado por colaborador: <strong className="font-mono">((Refugos Apontados + Faltas de A.G.) / Volume de A.G. Auditado) × 100</strong>. Inclui conferência física, Blitz e Liga DPO.
+                </p>
+              </div>
+
+              <button
+                type="button"
+                onClick={handleExportCollaboratorsCsv}
+                disabled={sortedCollabDrivers.length === 0 && sortedCollabHelpers.length === 0}
+                className="bg-slate-900 hover:bg-slate-800 disabled:opacity-40 text-white font-sans font-bold text-xs px-3.5 py-2 rounded-xl flex items-center gap-2 transition cursor-pointer shrink-0 self-start lg:self-auto"
+              >
+                <Download className="h-3.5 w-3.5" />
+                <span>Exportar CSV Colaboradores</span>
+              </button>
+            </div>
+
+            <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3 pt-2 border-t border-slate-100">
+              {/* Role Filter */}
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="flex items-center bg-slate-100 p-1 rounded-xl">
+                  <button
+                    type="button"
+                    onClick={() => setCollabRoleFilter('ambos')}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${
+                      collabRoleFilter === 'ambos' ? 'bg-slate-900 text-white shadow-xs' : 'text-slate-600'
+                    }`}
+                  >
+                    Motoristas & Ajudantes ({sortedCollabDrivers.length + sortedCollabHelpers.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setCollabRoleFilter('MOTORISTA')}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${
+                      collabRoleFilter === 'MOTORISTA' ? 'bg-red-600 text-white shadow-xs' : 'text-slate-600'
+                    }`}
+                  >
+                    Motoristas ({sortedCollabDrivers.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setCollabRoleFilter('AJUDANTE')}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${
+                      collabRoleFilter === 'AJUDANTE' ? 'bg-indigo-600 text-white shadow-xs' : 'text-slate-600'
+                    }`}
+                  >
+                    Ajudantes ({sortedCollabHelpers.length})
+                  </button>
+                </div>
+
+                <label className="flex items-center gap-1.5 text-xs font-semibold text-slate-700 bg-slate-50 border border-slate-200 px-2.5 py-1.5 rounded-lg cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={onlyMeasuredCollabs}
+                    onChange={e => setOnlyMeasuredCollabs(e.target.checked)}
+                    className="rounded text-red-600 focus:ring-red-500"
+                  />
+                  <span>Apenas com vol. A.G. medido</span>
+                </label>
+              </div>
+
+              {/* Sort Mode */}
+              <div className="flex flex-wrap items-center bg-slate-100 p-1 rounded-xl">
+                <button
+                  type="button"
+                  onClick={() => setCollabSortMode('maior_indice')}
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition cursor-pointer ${
+                    collabSortMode === 'maior_indice' ? 'bg-white text-red-700 shadow-xs' : 'text-slate-600'
+                  }`}
+                >
+                  Maior % Refugo
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCollabSortMode('maior_volume')}
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition cursor-pointer ${
+                    collabSortMode === 'maior_volume' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
+                  }`}
+                >
+                  Maior Volume (un)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCollabSortMode('maior_participacao')}
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition cursor-pointer ${
+                    collabSortMode === 'maior_participacao' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
+                  }`}
+                >
+                  Maior % Participação
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCollabSortMode('maior_incidencia')}
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition cursor-pointer ${
+                    collabSortMode === 'maior_incidencia' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
+                  }`}
+                >
+                  Mais Viagens c/ Refugo
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* Summary Podium Cards */}
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <div className="bg-white rounded-2xl border border-red-200 p-4 shadow-xs flex flex-col justify-between space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-[10px] font-mono font-extrabold uppercase text-red-700 bg-red-50 px-2 py-0.5 rounded">
+                  #1 Motorista Ofensor
+                </span>
+                <UserCheck className="h-4 w-4 text-red-600" />
+              </div>
+              {sortedCollabDrivers[0] ? (
+                <>
+                  <div>
+                    <strong className="font-sans text-sm font-extrabold text-slate-900 block truncate">
+                      {sortedCollabDrivers[0].name}
+                    </strong>
+                    <span className="text-[11px] font-mono text-slate-500">
+                      Matrícula: {sortedCollabDrivers[0].id} • {sortedCollabDrivers[0].tripsWithRefugo}/{sortedCollabDrivers[0].totalTrips} viagens
+                    </span>
+                  </div>
+                  <div className="flex items-baseline justify-between pt-2 border-t border-slate-100 font-mono">
+                    <strong className="text-lg font-extrabold text-red-600">
+                      {sortedCollabDrivers[0].refugoRatePct !== null
+                        ? `${sortedCollabDrivers[0].refugoRatePct.toFixed(2)}%`
+                        : `${sortedCollabDrivers[0].shareOfTotalPct.toFixed(1)}% part.`}
+                    </strong>
+                    <span className="text-xs font-bold text-slate-700">
+                      {sortedCollabDrivers[0].totalRefugoQty} un ({sortedCollabDrivers[0].pointedRefugoQty}ap + {sortedCollabDrivers[0].assetShortageQty}flt)
+                    </span>
+                  </div>
+                </>
+              ) : (
+                <p className="text-xs text-slate-400 italic py-3">Sem motorista com refugo neste filtro.</p>
+              )}
+            </div>
+
+            <div className="bg-white rounded-2xl border border-indigo-200 p-4 shadow-xs flex flex-col justify-between space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-[10px] font-mono font-extrabold uppercase text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded">
+                  #1 Ajudante Ofensor
+                </span>
+                <Users className="h-4 w-4 text-indigo-600" />
+              </div>
+              {sortedCollabHelpers[0] ? (
+                <>
+                  <div>
+                    <strong className="font-sans text-sm font-extrabold text-slate-900 block truncate">
+                      {sortedCollabHelpers[0].name}
+                    </strong>
+                    <span className="text-[11px] font-mono text-slate-500">
+                      ID: {sortedCollabHelpers[0].id} • {sortedCollabHelpers[0].tripsWithRefugo}/{sortedCollabHelpers[0].totalTrips} viagens
+                    </span>
+                  </div>
+                  <div className="flex items-baseline justify-between pt-2 border-t border-slate-100 font-mono">
+                    <strong className="text-lg font-extrabold text-indigo-700">
+                      {sortedCollabHelpers[0].refugoRatePct !== null
+                        ? `${sortedCollabHelpers[0].refugoRatePct.toFixed(2)}%`
+                        : `${sortedCollabHelpers[0].shareOfTotalPct.toFixed(1)}% part.`}
+                    </strong>
+                    <span className="text-xs font-bold text-slate-700">
+                      {sortedCollabHelpers[0].totalRefugoQty} un ({sortedCollabHelpers[0].pointedRefugoQty}ap + {sortedCollabHelpers[0].assetShortageQty}flt)
+                    </span>
+                  </div>
+                </>
+              ) : (
+                <p className="text-xs text-slate-400 italic py-3">Sem ajudante com refugo neste filtro.</p>
+              )}
+            </div>
+
+            <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-xs flex flex-col justify-between space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-[10px] font-mono font-extrabold uppercase text-slate-600 bg-slate-100 px-2 py-0.5 rounded">
+                  Consolidado Colaboradores
+                </span>
+                <Award className="h-4 w-4 text-amber-500" />
+              </div>
+              <div className="grid grid-cols-2 gap-2 pt-1">
+                <div className="bg-red-50/60 border border-red-100 p-2 rounded-xl">
+                  <span className="text-[9px] font-mono uppercase text-red-700 block font-bold">Motoristas</span>
+                  <strong className="font-mono text-lg font-extrabold text-slate-900">{sortedCollabDrivers.length}</strong>
+                </div>
+                <div className="bg-indigo-50/60 border border-indigo-100 p-2 rounded-xl">
+                  <span className="text-[9px] font-mono uppercase text-indigo-700 block font-bold">Ajudantes</span>
+                  <strong className="font-mono text-lg font-extrabold text-slate-900">{sortedCollabHelpers.length}</strong>
+                </div>
+              </div>
+              <div className="text-[11px] font-mono text-slate-500 pt-1 border-t border-slate-100 flex justify-between">
+                <span>Refugo Total Recorte:</span>
+                <strong className="text-slate-900">{summary.totalRefugos.toLocaleString('pt-BR')} un</strong>
+              </div>
+            </div>
+          </div>
+
+          {/* Ranking Columns */}
+          <div className={`grid grid-cols-1 ${collabRoleFilter === 'ambos' ? 'xl:grid-cols-2' : ''} gap-6`}>
+            {collabRoleFilter !== 'AJUDANTE' && (
+              <div className="space-y-3">
+                <div className="bg-white rounded-2xl border border-red-200 px-4 py-3 flex items-center justify-between shadow-xs">
+                  <div className="flex items-center gap-2">
+                    <div className="p-2 bg-red-50 text-red-600 rounded-xl">
+                      <UserCheck className="h-4 w-4" />
+                    </div>
+                    <div>
+                      <h4 className="font-sans font-bold text-slate-900 text-xs sm:text-sm uppercase">
+                        Ranking de Motoristas ({sortedCollabDrivers.length})
+                      </h4>
+                      <span className="text-[10px] text-slate-400">
+                        Motoristas não cadastrados consolidados em índice único DIARISTA
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                {sortedCollabDrivers.length === 0 ? (
+                  <div className="bg-white rounded-2xl border border-dashed border-slate-300 p-10 text-center text-xs text-slate-400 italic">
+                    Nenhum motorista com refugo encontrado para os filtros aplicados.
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    {sortedCollabDrivers.map((person, idx) => {
+                      const expandKey = `MOT_${person.key}`;
+                      const isExpanded = Boolean(expandedCollabKeys[expandKey]);
+                      const barWidth =
+                        person.refugoRatePct !== null
+                          ? Math.min(100, Math.max(4, person.refugoRatePct * 5))
+                          : Math.min(100, Math.max(4, person.shareOfTotalPct));
+                      const topMotives = Object.entries(person.reasons)
+                        .filter(([, q]) => q > 0)
+                        .sort((a, b) => b[1] - a[1])
+                        .slice(0, 3);
+
+                      return (
+                        <div
+                          key={expandKey}
+                          className={`bg-white rounded-2xl border transition shadow-xs overflow-hidden ${
+                            idx === 0 ? 'border-red-300' : 'border-slate-200'
+                          }`}
+                        >
+                          <div className="p-4 space-y-3">
+                            <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+                              <div className="flex items-start gap-3 min-w-0">
+                                <div
+                                  className={`w-9 h-9 rounded-xl flex items-center justify-center font-mono font-extrabold text-xs shrink-0 ${
+                                    idx === 0
+                                      ? 'bg-red-600 text-white'
+                                      : idx <= 2
+                                      ? 'bg-amber-500 text-white'
+                                      : 'bg-slate-900 text-white'
+                                  }`}
+                                >
+                                  #{idx + 1}
+                                </div>
+                                <div className="min-w-0">
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <span className="font-sans font-extrabold text-slate-900 text-sm truncate">
+                                      {person.name}
+                                    </span>
+                                    {person.key === 'DIARISTA_UNIFICADO' && (
+                                      <span className="text-[9px] font-bold uppercase bg-amber-100 text-amber-800 border border-amber-200 px-1.5 py-0.5 rounded">
+                                        Índice Único (Não Cadastrados)
+                                      </span>
+                                    )}
+                                    {person.involvedInCriticalVehicles && (
+                                      <span className="text-[9px] font-bold uppercase bg-red-100 text-red-800 border border-red-200 px-1.5 py-0.5 rounded">
+                                        Veículo Crítico
+                                      </span>
+                                    )}
+                                    {person.blitzTrips > 0 && (
+                                      <span className="text-[9px] font-bold uppercase bg-indigo-100 text-indigo-800 px-1.5 py-0.5 rounded">
+                                        {person.blitzTrips} Blitz
+                                      </span>
+                                    )}
+                                  </div>
+                                  <span className="text-[11px] font-mono text-slate-500 block mt-0.5">
+                                    Matrícula: <strong>{person.id}</strong> • {person.tripsWithRefugo}/{person.totalTrips} viagens c/ refugo ({person.incidenceRatePct.toFixed(0)}%)
+                                  </span>
+                                </div>
+                              </div>
+
+                              <div className="grid grid-cols-3 gap-2 text-right shrink-0">
+                                <div className="bg-red-50 border border-red-100 px-2.5 py-1.5 rounded-xl">
+                                  <span className="text-[9px] font-mono font-bold text-red-700 uppercase block">% Refugo</span>
+                                  <strong className="font-mono text-sm font-extrabold text-red-700">
+                                    {person.refugoRatePct !== null ? `${person.refugoRatePct.toFixed(2)}%` : 'S/ Vol.'}
+                                  </strong>
+                                </div>
+                                <div className="bg-slate-50 border border-slate-200 px-2.5 py-1.5 rounded-xl">
+                                  <span className="text-[9px] font-mono font-bold text-slate-500 uppercase block">% Total</span>
+                                  <strong className="font-mono text-sm font-extrabold text-slate-800">
+                                    {person.shareOfTotalPct.toFixed(1)}%
+                                  </strong>
+                                </div>
+                                <div className="bg-slate-50 border border-slate-200 px-2.5 py-1.5 rounded-xl">
+                                  <span className="text-[9px] font-mono font-bold text-slate-500 uppercase block">Total</span>
+                                  <strong className="font-mono text-sm font-extrabold text-slate-900">
+                                    {person.totalRefugoQty} un
+                                  </strong>
+                                  <span className="text-[9px] font-mono text-slate-400 block">
+                                    Ap:{person.pointedRefugoQty} • Flt:{person.assetShortageQty}
+                                  </span>
+                                </div>
+                              </div>
+                            </div>
+
+                            <div className="h-1.5 w-full bg-slate-100 rounded-full overflow-hidden">
+                              <div
+                                className={`h-full rounded-full ${idx === 0 ? 'bg-red-600' : 'bg-amber-500'}`}
+                                style={{ width: `${barWidth}%` }}
+                              />
+                            </div>
+
+                            <div className="flex flex-wrap items-center justify-between gap-2 text-[10px]">
+                              <div className="flex flex-wrap gap-1.5">
+                                {person.platesList.map(pl => {
+                                  const isCritPlate = summary.criticalVehiclePlates.has(pl.plate);
+                                  return (
+                                    <span
+                                      key={pl.plate}
+                                      className={`font-mono font-bold px-2 py-0.5 rounded border ${
+                                        isCritPlate
+                                          ? 'bg-red-50 text-red-800 border-red-200'
+                                          : 'bg-slate-50 text-slate-700 border-slate-200'
+                                      }`}
+                                    >
+                                      {pl.plate}: {pl.refugoQty} un{pl.refugoRatePct !== null ? ` (${pl.refugoRatePct.toFixed(2)}%)` : ''}
+                                    </span>
+                                  );
+                                })}
+                              </div>
+                              <div className="flex flex-wrap gap-1">
+                                {topMotives.map(([mot, q]) => (
+                                  <span key={mot} className="bg-slate-100 text-slate-600 px-1.5 py-0.5 rounded font-semibold uppercase">
+                                    {mot}: {q}
+                                  </span>
+                                ))}
+                              </div>
+                            </div>
+
+                            <div className="flex items-center justify-between pt-1 border-t border-slate-100">
+                              <span className="text-[10px] font-mono text-slate-400">
+                                Vol. A.G. Auditado: <strong className="text-slate-700">{person.measuredVolume > 0 ? `${person.measuredVolume.toLocaleString('pt-BR')} un` : 'Estimado'}</strong>
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setExpandedCollabKeys(prev => ({ ...prev, [expandKey]: !prev[expandKey] }))
+                                }
+                                className="text-xs font-bold text-slate-600 hover:text-slate-900 flex items-center gap-1 px-2 py-1 rounded-lg hover:bg-slate-100 transition cursor-pointer"
+                              >
+                                {isExpanded ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+                                <span>{isExpanded ? 'Ocultar mapas' : `Ver mapas e detalhes (${person.records.length})`}</span>
+                              </button>
+                            </div>
+                          </div>
+
+                          {isExpanded && (
+                            <div className="bg-slate-50 border-t border-slate-200 p-3 overflow-x-auto">
+                              <table className="w-full text-left text-[11px]">
+                                <thead>
+                                  <tr className="text-[9px] font-mono uppercase text-slate-500 border-b border-slate-200">
+                                    <th className="py-1.5 pr-2">Data</th>
+                                    <th className="py-1.5 pr-2">Mapa</th>
+                                    <th className="py-1.5 pr-2">Placa</th>
+                                    <th className="py-1.5 pr-2">Ajudante</th>
+                                    <th className="py-1.5 pr-2 text-right">Apont.</th>
+                                    <th className="py-1.5 pr-2 text-right">Falta A.G.</th>
+                                    <th className="py-1.5 pr-2 text-right">Total</th>
+                                    <th className="py-1.5 pr-2 text-right">% Ref.</th>
+                                    <th className="py-1.5">Motivos</th>
+                                  </tr>
+                                </thead>
+                                <tbody className="divide-y divide-slate-200/70">
+                                  {person.records.map(rec => (
+                                    <tr key={rec.id + rec.source} className="hover:bg-white">
+                                      <td className="py-1.5 pr-2 font-mono text-slate-600 whitespace-nowrap">{formatBrDate(rec.date)}</td>
+                                      <td className="py-1.5 pr-2 font-mono font-bold text-slate-900 whitespace-nowrap">
+                                        {rec.routeMap}
+                                        {rec.isBlitz && <span className="ml-1 text-[8px] bg-indigo-100 text-indigo-800 px-1 rounded">BLITZ</span>}
+                                      </td>
+                                      <td className="py-1.5 pr-2 font-mono font-bold text-slate-800">{rec.plate}</td>
+                                      <td className="py-1.5 pr-2 text-slate-700">{rec.helperName}</td>
+                                      <td className="py-1.5 pr-2 text-right font-mono">{rec.pointedRefugoQty}</td>
+                                      <td className="py-1.5 pr-2 text-right font-mono font-bold text-rose-600">{rec.assetShortageQty || '-'}</td>
+                                      <td className="py-1.5 pr-2 text-right font-mono font-bold text-red-700">{rec.refugoQty} un</td>
+                                      <td className="py-1.5 pr-2 text-right font-mono font-bold">{rec.refugoRatePct !== null ? `${rec.refugoRatePct.toFixed(2)}%` : '-'}</td>
+                                      <td className="py-1.5 text-slate-600">{rec.motivesSummary}</td>
+                                    </tr>
+                                  ))}
+                                </tbody>
+                              </table>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {collabRoleFilter !== 'MOTORISTA' && (
+              <div className="space-y-3">
+                <div className="bg-white rounded-2xl border border-indigo-200 px-4 py-3 flex items-center justify-between shadow-xs">
+                  <div className="flex items-center gap-2">
+                    <div className="p-2 bg-indigo-50 text-indigo-600 rounded-xl">
+                      <Users className="h-4 w-4" />
+                    </div>
+                    <div>
+                      <h4 className="font-sans font-bold text-slate-900 text-xs sm:text-sm uppercase">
+                        Ranking de Ajudantes ({sortedCollabHelpers.length})
+                      </h4>
+                      <span className="text-[10px] text-slate-400">
+                        Inclui atribuições diretas e viagens com motorista diarista/não cadastrado
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                {sortedCollabHelpers.length === 0 ? (
+                  <div className="bg-white rounded-2xl border border-dashed border-slate-300 p-10 text-center text-xs text-slate-400 italic">
+                    Nenhum ajudante com refugo encontrado para os filtros aplicados.
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    {sortedCollabHelpers.map((person, idx) => {
+                      const expandKey = `AJU_${person.key}`;
+                      const isExpanded = Boolean(expandedCollabKeys[expandKey]);
+                      const barWidth =
+                        person.refugoRatePct !== null
+                          ? Math.min(100, Math.max(4, person.refugoRatePct * 5))
+                          : Math.min(100, Math.max(4, person.shareOfTotalPct));
+                      const topMotives = Object.entries(person.reasons)
+                        .filter(([, q]) => q > 0)
+                        .sort((a, b) => b[1] - a[1])
+                        .slice(0, 3);
+
+                      return (
+                        <div
+                          key={expandKey}
+                          className={`bg-white rounded-2xl border transition shadow-xs overflow-hidden ${
+                            idx === 0 ? 'border-indigo-300' : 'border-slate-200'
+                          }`}
+                        >
+                          <div className="p-4 space-y-3">
+                            <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+                              <div className="flex items-start gap-3 min-w-0">
+                                <div
+                                  className={`w-9 h-9 rounded-xl flex items-center justify-center font-mono font-extrabold text-xs shrink-0 ${
+                                    idx === 0
+                                      ? 'bg-indigo-600 text-white'
+                                      : idx <= 2
+                                      ? 'bg-amber-500 text-white'
+                                      : 'bg-slate-700 text-white'
+                                  }`}
+                                >
+                                  #{idx + 1}
+                                </div>
+                                <div className="min-w-0">
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <span className="font-sans font-extrabold text-slate-900 text-sm truncate">
+                                      {person.name}
+                                    </span>
+                                    {person.involvedInCriticalVehicles && (
+                                      <span className="text-[9px] font-bold uppercase bg-red-100 text-red-800 border border-red-200 px-1.5 py-0.5 rounded">
+                                        Veículo Crítico
+                                      </span>
+                                    )}
+                                    {person.blitzTrips > 0 && (
+                                      <span className="text-[9px] font-bold uppercase bg-indigo-100 text-indigo-800 px-1.5 py-0.5 rounded">
+                                        {person.blitzTrips} Blitz
+                                      </span>
+                                    )}
+                                  </div>
+                                  <span className="text-[11px] font-mono text-slate-500 block mt-0.5">
+                                    Matrícula/ID: <strong>{person.id}</strong> • {person.tripsWithRefugo}/{person.totalTrips} viagens c/ refugo ({person.incidenceRatePct.toFixed(0)}%)
+                                  </span>
+                                </div>
+                              </div>
+
+                              <div className="grid grid-cols-3 gap-2 text-right shrink-0">
+                                <div className="bg-indigo-50 border border-indigo-100 px-2.5 py-1.5 rounded-xl">
+                                  <span className="text-[9px] font-mono font-bold text-indigo-700 uppercase block">% Refugo</span>
+                                  <strong className="font-mono text-sm font-extrabold text-indigo-700">
+                                    {person.refugoRatePct !== null ? `${person.refugoRatePct.toFixed(2)}%` : 'S/ Vol.'}
+                                  </strong>
+                                </div>
+                                <div className="bg-slate-50 border border-slate-200 px-2.5 py-1.5 rounded-xl">
+                                  <span className="text-[9px] font-mono font-bold text-slate-500 uppercase block">% Total</span>
+                                  <strong className="font-mono text-sm font-extrabold text-slate-800">
+                                    {person.shareOfTotalPct.toFixed(1)}%
+                                  </strong>
+                                </div>
+                                <div className="bg-slate-50 border border-slate-200 px-2.5 py-1.5 rounded-xl">
+                                  <span className="text-[9px] font-mono font-bold text-slate-500 uppercase block">Total</span>
+                                  <strong className="font-mono text-sm font-extrabold text-slate-900">
+                                    {person.totalRefugoQty} un
+                                  </strong>
+                                  <span className="text-[9px] font-mono text-slate-400 block">
+                                    Ap:{person.pointedRefugoQty} • Flt:{person.assetShortageQty}
+                                  </span>
+                                </div>
+                              </div>
+                            </div>
+
+                            <div className="h-1.5 w-full bg-slate-100 rounded-full overflow-hidden">
+                              <div
+                                className={`h-full rounded-full ${idx === 0 ? 'bg-indigo-600' : 'bg-amber-500'}`}
+                                style={{ width: `${barWidth}%` }}
+                              />
+                            </div>
+
+                            <div className="flex flex-wrap items-center justify-between gap-2 text-[10px]">
+                              <div className="flex flex-wrap gap-1.5">
+                                {person.platesList.map(pl => {
+                                  const isCritPlate = summary.criticalVehiclePlates.has(pl.plate);
+                                  return (
+                                    <span
+                                      key={pl.plate}
+                                      className={`font-mono font-bold px-2 py-0.5 rounded border ${
+                                        isCritPlate
+                                          ? 'bg-red-50 text-red-800 border-red-200'
+                                          : 'bg-slate-50 text-slate-700 border-slate-200'
+                                      }`}
+                                    >
+                                      {pl.plate}: {pl.refugoQty} un{pl.refugoRatePct !== null ? ` (${pl.refugoRatePct.toFixed(2)}%)` : ''}
+                                    </span>
+                                  );
+                                })}
+                              </div>
+                              <div className="flex flex-wrap gap-1">
+                                {topMotives.map(([mot, q]) => (
+                                  <span key={mot} className="bg-slate-100 text-slate-600 px-1.5 py-0.5 rounded font-semibold uppercase">
+                                    {mot}: {q}
+                                  </span>
+                                ))}
+                              </div>
+                            </div>
+
+                            <div className="flex items-center justify-between pt-1 border-t border-slate-100">
+                              <span className="text-[10px] font-mono text-slate-400">
+                                Vol. A.G. Auditado: <strong className="text-slate-700">{person.measuredVolume > 0 ? `${person.measuredVolume.toLocaleString('pt-BR')} un` : 'Estimado'}</strong>
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setExpandedCollabKeys(prev => ({ ...prev, [expandKey]: !prev[expandKey] }))
+                                }
+                                className="text-xs font-bold text-slate-600 hover:text-slate-900 flex items-center gap-1 px-2 py-1 rounded-lg hover:bg-slate-100 transition cursor-pointer"
+                              >
+                                {isExpanded ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+                                <span>{isExpanded ? 'Ocultar mapas' : `Ver mapas e detalhes (${person.records.length})`}</span>
+                              </button>
+                            </div>
+                          </div>
+
+                          {isExpanded && (
+                            <div className="bg-slate-50 border-t border-slate-200 p-3 overflow-x-auto">
+                              <table className="w-full text-left text-[11px]">
+                                <thead>
+                                  <tr className="text-[9px] font-mono uppercase text-slate-500 border-b border-slate-200">
+                                    <th className="py-1.5 pr-2">Data</th>
+                                    <th className="py-1.5 pr-2">Mapa</th>
+                                    <th className="py-1.5 pr-2">Placa</th>
+                                    <th className="py-1.5 pr-2">Motorista</th>
+                                    <th className="py-1.5 pr-2 text-right">Apont.</th>
+                                    <th className="py-1.5 pr-2 text-right">Falta A.G.</th>
+                                    <th className="py-1.5 pr-2 text-right">Total</th>
+                                    <th className="py-1.5 pr-2 text-right">% Ref.</th>
+                                    <th className="py-1.5">Motivos</th>
+                                  </tr>
+                                </thead>
+                                <tbody className="divide-y divide-slate-200/70">
+                                  {person.records.map(rec => (
+                                    <tr key={rec.id + rec.source} className="hover:bg-white">
+                                      <td className="py-1.5 pr-2 font-mono text-slate-600 whitespace-nowrap">{formatBrDate(rec.date)}</td>
+                                      <td className="py-1.5 pr-2 font-mono font-bold text-slate-900 whitespace-nowrap">
+                                        {rec.routeMap}
+                                        {rec.isBlitz && <span className="ml-1 text-[8px] bg-indigo-100 text-indigo-800 px-1 rounded">BLITZ</span>}
+                                      </td>
+                                      <td className="py-1.5 pr-2 font-mono font-bold text-slate-800">{rec.plate}</td>
+                                      <td className="py-1.5 pr-2 text-slate-700">{rec.driverName}</td>
+                                      <td className="py-1.5 pr-2 text-right font-mono">{rec.pointedRefugoQty}</td>
+                                      <td className="py-1.5 pr-2 text-right font-mono font-bold text-rose-600">{rec.assetShortageQty || '-'}</td>
+                                      <td className="py-1.5 pr-2 text-right font-mono font-bold text-indigo-700">{rec.refugoQty} un</td>
+                                      <td className="py-1.5 pr-2 text-right font-mono font-bold">{rec.refugoRatePct !== null ? `${rec.refugoRatePct.toFixed(2)}%` : '-'}</td>
+                                      <td className="py-1.5 text-slate-600">{rec.motivesSummary}</td>
+                                    </tr>
+                                  ))}
+                                </tbody>
+                              </table>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
         </div>
       )}
 
@@ -856,7 +1720,7 @@ export default function RefugosAvariasDashboard({
                 <span>Ranking de Veículos com Maior Percentual de Refugo</span>
               </h3>
               <p className="text-xxs text-slate-500 mt-0.5">
-                Cálculo: <strong className="font-mono">((Refugos Apontados + Faltas de A.G.) / Volume de A.G. Conferidos) × 100</strong>. Índice global atual:{' '}
+                Cálculo: média das conferências elegíveis (Blitz ou com refugo/falta de A.G.) usando apenas os ativos de giro daqueles veículos. Índice médio global:{' '}
                 <strong className="font-mono text-red-600">{summary.globalRefugoIndexPct.toFixed(2)}%</strong>.
               </p>
             </div>
@@ -1424,6 +2288,43 @@ export default function RefugosAvariasDashboard({
             </div>
           </div>
 
+          {/* Pending Drawn Blitz Routes Compliance Alert */}
+          {summary.blitzPendingRoutes.length > 0 && (
+            <div className="bg-rose-50 border-2 border-rose-300 rounded-2xl p-5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <AlertTriangle className="h-5 w-5 text-rose-600 shrink-0" />
+                  <div>
+                    <h3 className="font-sans font-extrabold text-rose-950 text-xs sm:text-sm uppercase">
+                      Veículos Sorteados na Blitz Aguardando Execução ({summary.blitzPendingRoutes.length})
+                    </h3>
+                    <p className="text-[11px] text-rose-800">
+                      Estes mapas estão sorteados na Blitz e não estão em Pernoite — o processo obrigatório de Blitz ainda não foi concluído.
+                    </p>
+                  </div>
+                </div>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                {summary.blitzPendingRoutes.map(pr => (
+                  <div key={`${pr.routeMap}_${pr.date}`} className="bg-white border border-rose-200 rounded-xl p-3 text-xs space-y-1">
+                    <div className="flex items-center justify-between">
+                      <span className="font-mono font-extrabold text-slate-900">Mapa {pr.routeMap}</span>
+                      <span className="text-[9px] font-mono font-bold uppercase px-1.5 py-0.5 rounded bg-rose-100 text-rose-800">
+                        {pr.status}
+                      </span>
+                    </div>
+                    <div className="font-mono text-[11px] text-slate-600">
+                      Placa: <strong>{pr.plate}</strong> • {formatBrDate(pr.date)}
+                    </div>
+                    <div className="text-[11px] text-slate-500 truncate">
+                      Motorista: <strong className="text-slate-700">{pr.driverName}</strong>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           {/* Detailed Blitz log table */}
           <div className="bg-white rounded-2xl border border-slate-200 shadow-xs p-6 space-y-4">
             <h3 className="font-sans font-bold text-slate-900 text-sm uppercase">
@@ -1519,18 +2420,24 @@ export default function RefugosAvariasDashboard({
                   routeByMap.get((audit.routeMap || '').trim().toUpperCase()) ||
                   routeByMap.get(normalizeMapCode(audit.routeMap || '').toUpperCase());
 
-                const drvName =
-                  drivers.find(d => d.id === audit.driverId)?.name ||
-                  audit.tempDriverName ||
-                  matchedRoute?.driverName ||
-                  audit.driverId ||
-                  'Não Informado';
+                const rawDrvObj = drivers.find(d => d.id === audit.driverId);
+                const drvName = (rawDrvObj && isOfficiallyRegisteredDriver(rawDrvObj))
+                  ? rawDrvObj.name
+                  : (() => {
+                      const rawLabel = (
+                        (rawDrvObj && !isOfficiallyRegisteredDriver(rawDrvObj) ? rawDrvObj.name : '') ||
+                        audit.tempDriverName ||
+                        matchedRoute?.driverName ||
+                        ''
+                      ).trim().toUpperCase();
+                      return rawLabel && rawLabel !== 'DIARISTA' ? `DIARISTA (${rawLabel})` : 'DIARISTA';
+                    })();
 
+                const rawHlpObj = audit.helperId ? drivers.find(d => d.id === audit.helperId) : undefined;
                 const helperName =
-                  (audit.helperId && drivers.find(d => d.id === audit.helperId)?.name) ||
+                  (rawHlpObj && isOfficiallyRegisteredDriver(rawHlpObj) && rawHlpObj.name) ||
                   audit.tempHelperName ||
                   matchedRoute?.helperName ||
-                  audit.helperId ||
                   'Sem Ajudante Informado';
 
                 return (
@@ -1643,6 +2550,146 @@ export default function RefugosAvariasDashboard({
               })}
             </div>
           )}
+        </div>
+      )}
+
+      {/* TAB 5: REFUGO POR MAPA & COLABORADORES */}
+      {currentSubTab === 'refugo_por_mapa' && (
+        <div className="space-y-6">
+          <div className="bg-white rounded-2xl border border-amber-200 shadow-xs p-6 space-y-5">
+            <div className="border-b border-slate-100 pb-3 flex items-center justify-between">
+              <div>
+                <h3 className="font-sans font-bold text-slate-900 text-sm uppercase">
+                  Painel de Refugo por Mapa & Colaboradores
+                </h3>
+                <p className="text-xxs text-slate-400 mt-0.5">
+                  Ativos de giro conferidos apenas nos mapas da Blitz ou com refugo/falta apontada, ranking de mapas e colaboradores.
+                </p>
+              </div>
+              <span className="text-[10px] bg-amber-100 text-amber-900 font-mono px-2.5 py-0.5 rounded-md font-bold">
+                {summary.mapRanking.length} Mapas Analisados
+              </span>
+            </div>
+
+            {/* Ranking de Mapas Table */}
+            <div className="space-y-3">
+              <h4 className="font-sans font-bold text-slate-800 text-xs uppercase tracking-wider">Ranking de Refugo por Mapa</h4>
+              {summary.mapRanking.length === 0 ? (
+                <div className="text-center py-8 text-xs text-slate-400 italic border border-dashed border-slate-200 rounded-xl">
+                  Nenhum mapa encontrado para os filtros atuais.
+                </div>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead>
+                      <tr className="text-[10px] font-mono uppercase text-slate-500 border-b border-slate-200">
+                        <th className="py-2 pr-3">#</th>
+                        <th className="py-2 pr-3">Mapa</th>
+                        <th className="py-2 pr-3">Data</th>
+                        <th className="py-2 pr-3">Placa</th>
+                        <th className="py-2 pr-3">Motorista</th>
+                        <th className="py-2 pr-3">Ajudante</th>
+                        <th className="py-2 pr-3 text-right">Ativos Conf.</th>
+                        <th className="py-2 pr-3 text-right">Refugo Total</th>
+                        <th className="py-2 pr-3 text-right">Taxa (%)</th>
+                        <th className="py-2">Principal Motivo</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {summary.mapRanking.map((m, idx) => (
+                        <tr key={m.routeMap + m.date + idx} className="hover:bg-amber-50/40">
+                          <td className="py-2.5 pr-3 font-mono text-slate-400">#{idx + 1}</td>
+                          <td className="py-2.5 pr-3 font-mono font-bold text-slate-900 flex items-center gap-1.5">
+                            {m.routeMap}
+                            {m.isBlitz && (
+                              <span className="text-[8px] bg-indigo-100 text-indigo-800 px-1 py-0.2 rounded font-mono font-bold">BLITZ</span>
+                            )}
+                          </td>
+                          <td className="py-2.5 pr-3 font-mono text-slate-600">{formatBrDate(m.date)}</td>
+                          <td className="py-2.5 pr-3 font-mono font-bold text-slate-800">{m.plate}</td>
+                          <td className="py-2.5 pr-3 font-semibold text-slate-800">{m.driverName}</td>
+                          <td className="py-2.5 pr-3 text-slate-600">{m.helperName}</td>
+                          <td className="py-2.5 pr-3 text-right font-mono text-slate-700">
+                            {m.totalAssetsChecked > 0 ? `${m.totalAssetsChecked.toLocaleString('pt-BR')} un` : '-'}
+                          </td>
+                          <td className="py-2.5 pr-3 text-right font-mono font-bold text-red-600">
+                            {m.totalRefugoQty} un
+                            {m.assetShortageQty > 0 && (
+                              <span className="block text-[9px] font-normal text-rose-700">
+                                ({m.pointedRefugoQty} ap + {m.assetShortageQty} falta)
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-2.5 pr-3 text-right font-mono font-bold text-slate-800">
+                            {m.refugoRatePct !== null ? `${m.refugoRatePct.toFixed(2)}%` : '-'}
+                          </td>
+                          <td className="py-2.5 text-[11px] text-slate-600 uppercase">{m.topMotive}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+
+            {/* Sub-guia: Ranking por Colaboradores (Motoristas & Ajudantes) */}
+            <div className="pt-6 border-t border-slate-200 space-y-4">
+              <div>
+                <h4 className="font-sans font-bold text-slate-900 text-xs uppercase tracking-wider">
+                  Ranking de Colaboradores (Motoristas & Ajudantes) por Índice de Refugo
+                </h4>
+                <p className="text-xxs text-slate-400 mt-0.5">
+                  Ordenado do maior para o menor índice de refugo entre todos os profissionais envolvidos.
+                </p>
+              </div>
+
+              {summary.mapCollabRanking.length === 0 ? (
+                <div className="text-center py-8 text-xs text-slate-400 italic border border-dashed border-slate-200 rounded-xl">
+                  Nenhum colaborador com refugo registrado.
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                  {summary.mapCollabRanking.map((collab, idx) => (
+                    <div
+                      key={collab.key}
+                      className="p-4 bg-slate-50 border border-slate-200 rounded-xl hover:bg-white transition flex flex-col justify-between space-y-3"
+                    >
+                      <div className="flex justify-between items-start">
+                        <div>
+                          <span className="text-[9px] font-mono text-slate-400 font-bold block">
+                            #{idx + 1} • {collab.role}
+                          </span>
+                          <span className="font-sans font-extrabold text-slate-900 text-xs block mt-0.5">
+                            {collab.name}
+                          </span>
+                        </div>
+                        <span className="px-2 py-0.5 rounded font-mono text-xs font-extrabold bg-red-100 text-red-800">
+                          {collab.totalRefugoQty} un
+                        </span>
+                      </div>
+
+                      <div className="text-[11px] text-slate-600 space-y-1 bg-white p-2 rounded-lg border border-slate-100">
+                        <div className="flex justify-between">
+                          <span className="text-slate-400">Mapas/Viagens:</span>
+                          <strong className="font-mono text-slate-800">{collab.totalTrips}</strong>
+                        </div>
+                        <div className="flex justify-between">
+                          <span className="text-slate-400">Taxa de Refugo:</span>
+                          <strong className="font-mono text-red-600">
+                            {collab.refugoRatePct !== null ? `${collab.refugoRatePct.toFixed(2)}%` : `${collab.shareOfTotalPct.toFixed(1)}% part.`}
+                          </strong>
+                        </div>
+                        <div className="flex justify-between">
+                          <span className="text-slate-400">Principal Motivo:</span>
+                          <strong className="text-slate-800 uppercase truncate max-w-[140px]">{collab.topReason}</strong>
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
         </div>
       )}
     </div>

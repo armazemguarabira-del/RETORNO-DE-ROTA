@@ -30,6 +30,7 @@ import {
 } from 'lucide-react';
 import { 
   User, 
+  Driver,
   AuditSession, 
   ImportedRoute, 
   CarregamentoProcess, 
@@ -43,6 +44,7 @@ import {
 interface LigaViewProps {
   currentUser: User;
   users: User[];
+  drivers?: Driver[];
   audits: AuditSession[];
   importedRoutes: ImportedRoute[];
   carregamentos: CarregamentoProcess[];
@@ -296,6 +298,8 @@ export default function LigaView({
   const [blitzItemName, setBlitzItemName] = useState('GARRAFA 600ML AMBEV REFUGADA');
   const [blitzItemQty, setBlitzItemQty] = useState<number>(1);
   const [blitzItemObs, setBlitzItemObs] = useState('');
+  const [blitzDriverName, setBlitzDriverName] = useState('');
+  const [blitzHelperName, setBlitzHelperName] = useState('');
 
   const [viewingPhotoUrl, setViewingPhotoUrl] = useState<string | null>(null);
 
@@ -524,7 +528,8 @@ export default function LigaView({
     return ordered.slice(0, 2).map(r => ({
       plate: r.plate,
       routeMap: r.routeMap,
-      driverName: r.driverName,
+      driverName: r.driverName || '',
+      helperName: r.helperName || '',
       isMarkedBlitz: !!r.isBlitz
     }));
   }, [importedRoutes, todayStr]);
@@ -965,7 +970,11 @@ export default function LigaView({
 
   const handleSaveBlitzInspection = () => {
     if (!blitzSelectedVehicle) {
-      alert("Selecione um dos 2 veículos alertados para a blitz.");
+      alert("Selecione o veículo alertado para a blitz.");
+      return;
+    }
+    if (!blitzDriverName.trim()) {
+      alert("É obrigatório informar o nome do motorista responsável pela blitz de refugo.");
       return;
     }
     if (!blitzItemQty || blitzItemQty < 1) {
@@ -981,6 +990,8 @@ export default function LigaView({
       userName: activeSubjectUser.name,
       plate: blitzSelectedVehicle,
       routeMap: matchedVeh?.routeMap || 'MAPA-BLITZ',
+      driverName: blitzDriverName.trim().toUpperCase(),
+      helperName: blitzHelperName.trim().toUpperCase() || 'SEM AJUDANTE INFORMADO',
       items: [
         {
           code: blitzItemCode,
@@ -996,7 +1007,9 @@ export default function LigaView({
     setShowBlitzModal(false);
     setBlitzItemQty(1);
     setBlitzItemObs('');
-    alert(`✅ Blitz de Refugo registrada para o veículo ${blitzSelectedVehicle}!`);
+    setBlitzDriverName('');
+    setBlitzHelperName('');
+    alert(`✅ Blitz de Refugo registrada para o veículo ${blitzSelectedVehicle} (Motorista: ${blitzDriverName.trim().toUpperCase()})!`);
   };
 
   // Format month name in pt-BR
@@ -1562,7 +1575,10 @@ export default function LigaView({
                       <button
                         type="button"
                         onClick={() => {
-                          setBlitzSelectedVehicle(dailyBlitzAlertVehicles[0]?.plate || '');
+                          const first = dailyBlitzAlertVehicles[0];
+                          setBlitzSelectedVehicle(first?.plate || '');
+                          setBlitzDriverName(first?.driverName || '');
+                          setBlitzHelperName(first?.helperName || '');
                           setShowBlitzModal(true);
                         }}
                         className="w-full bg-red-600 hover:bg-red-700 text-white text-xs font-bold py-2 px-2.5 rounded-lg shadow-sm flex items-center justify-center space-x-1 cursor-pointer"
@@ -2446,7 +2462,15 @@ export default function LigaView({
               </label>
               <select
                 value={blitzSelectedVehicle}
-                onChange={(e) => setBlitzSelectedVehicle(e.target.value)}
+                onChange={(e) => {
+                  const plate = e.target.value;
+                  setBlitzSelectedVehicle(plate);
+                  const matched = dailyBlitzAlertVehicles.find(v => v.plate === plate);
+                  if (matched) {
+                    setBlitzDriverName(matched.driverName || '');
+                    setBlitzHelperName(matched.helperName || '');
+                  }
+                }}
                 className="w-full text-xs font-bold bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-slate-800 focus:outline-none focus:ring-2 focus:ring-red-500"
               >
                 {dailyBlitzAlertVehicles.map(v => (
@@ -2455,6 +2479,33 @@ export default function LigaView({
                   </option>
                 ))}
               </select>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  Motorista Responsável <span className="text-red-500">*</span>
+                </label>
+                <input
+                  type="text"
+                  value={blitzDriverName}
+                  onChange={(e) => setBlitzDriverName(e.target.value)}
+                  placeholder="Nome do motorista"
+                  className="w-full text-xs font-bold bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-slate-800"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  Ajudante (se houver)
+                </label>
+                <input
+                  type="text"
+                  value={blitzHelperName}
+                  onChange={(e) => setBlitzHelperName(e.target.value)}
+                  placeholder="Nome do ajudante"
+                  className="w-full text-xs font-bold bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-slate-800"
+                />
+              </div>
             </div>
 
             <div className="grid grid-cols-2 gap-3">
