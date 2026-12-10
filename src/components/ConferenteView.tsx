@@ -3,7 +3,7 @@ import { User, Driver, Vehicle, Product, ActiveAsset, AuditSession, AuditItem, A
 import { ImageDB, PhotoRecord } from '../imageDb';
 import { DEFAULT_ACTIVE_ASSETS } from '../data';
 import { isOfficiallyRegisteredDriver } from '../utils/refugoAnalytics';
-import { isClientFirebaseActive, saveDirectlyToFirestore, saveTargetedBatchToFirestore } from '../clientFirebase';
+import { isClientFirebaseActive, saveDirectlyToFirestore, saveTargetedBatchToFirestore, deleteDocFromFirestore } from '../clientFirebase';
 import { 
   Play, ClipboardCheck, Search, Plus, Trash2, ArrowRight, AlertTriangle, 
   Clock, RefreshCw, UserCheck, Camera, Upload, Bell, CheckCircle2, 
@@ -368,6 +368,20 @@ export default function ConferenteView({
   const [helperId, setHelperId] = useState('');
   const [arrivalKm, setArrivalKm] = useState<number | ''>('');
   const [selectedRoutesForUnify, setSelectedRoutesForUnify] = useState<string[]>([]);
+  const [mobileUnifyMode, setMobileUnifyMode] = useState(false);
+  const [unifyFormHint, setUnifyFormHint] = useState<string | null>(null);
+  const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const longPressStartPosRef = useRef<{ x: number; y: number } | null>(null);
+  const longPressTriggeredRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    return () => {
+      if (longPressTimerRef.current) {
+        clearTimeout(longPressTimerRef.current);
+        longPressTimerRef.current = null;
+      }
+    };
+  }, []);
   
   // Temporary registration request states
   const [tempPlate, setTempPlate] = useState('');
@@ -645,12 +659,13 @@ export default function ConferenteView({
       // Prepopulate the form with route details ready to start conference
       setRouteMap(targetMap);
       if (targetPartsUpper.length > 0) {
-        setSelectedRouteMaps(targetPartsUpper);
-        setSelectedRoutesForUnify(targetPartsUpper);
+        const normalizedParts = Array.from(new Set(targetPartsUpper.map(p => normalizeMapCode(p).toUpperCase()).filter(Boolean)));
+        setSelectedRouteMaps(normalizedParts);
+        setSelectedRoutesForUnify(normalizedParts);
       }
       setPlate(targetPlate);
       if (pendingUnloadData.helperName) {
-        setTempHelperName(pendingUnloadData.helperName);
+        autoSelectHelperForRoute({ helperName: pendingUnloadData.helperName });
       }
     }
   };
@@ -1350,152 +1365,363 @@ export default function ConferenteView({
     setTempHelperName('');
   };
 
-  const handleAddMapTag = (value: string) => {
-    const parts = value
+  const parseMapTokens = (raw: string): string[] => {
+    if (!raw) return [];
+    const tokens = String(raw)
       .split(/[+,;]/)
-      .map(p => p.trim().toUpperCase())
+      .map(p => normalizeMapCode(p).toUpperCase() || p.trim().toUpperCase())
       .filter(Boolean);
+    return Array.from(new Set(tokens));
+  };
+
+  const isMapSelectedInUnify = (mapStr: string, selectedList: string[]): boolean => {
+    const tokens = parseMapTokens(mapStr);
+    if (tokens.length === 0 || selectedList.length === 0) return false;
+    const selectedNorms = new Set(selectedList.map(m => normalizeMapCode(m).toUpperCase() || m.trim().toUpperCase()));
+    return tokens.every(t => selectedNorms.has(t));
+  };
+
+  const syncFormFieldsFromSelectedMaps = (next: string[]) => {
+    if (next.length === 0) {
+      setRouteMap('');
+      setPlate('');
+      setDriverId('');
+      setHelperId('');
+      setTempDriverName('');
+      setTempHelperName('');
+      setSelectedRoutesForUnify([]);
+      setMobileUnifyMode(false);
+      setUnifyFormHint(null);
+      return;
+    }
+
+    setRouteMap(next.join(' + '));
+    setSelectedRoutesForUnify(next);
+
+    const infos = next.map(m => findMapInfo(m)).filter(Boolean) as NonNullable<ReturnType<typeof findMapInfo>>[];
+    const plates = infos.map(info => info.plate).filter(Boolean);
+    const uniquePlates = Array.from(new Set(plates));
+    if (uniquePlates.length > 0) {
+      setPlate(uniquePlates.join(' / '));
+    }
+
+    // Search all selected maps for a registered driver first, then fallback to first available
+    let driverMatched = false;
+    for (const info of infos) {
+      if ((info.driverId && isRegisteredCollabId(info.driverId)) || (info.driverName && findRegisteredDriver(info.driverName, 'MOTORISTA'))) {
+        autoSelectDriverForRoute({ driverId: info.driverId, driverName: info.driverName });
+        driverMatched = true;
+        break;
+      }
+    }
+    if (!driverMatched && infos[0]) {
+      autoSelectDriverForRoute({ driverId: infos[0].driverId, driverName: infos[0].driverName });
+    }
+
+    // Search all selected maps for a registered helper first, then fallback to first available
+    let helperMatched = false;
+    for (const info of infos) {
+      if ((info.helperId && isRegisteredCollabId(info.helperId)) || (info.helperName && findRegisteredDriver(info.helperName, 'AJUDANTE'))) {
+        autoSelectHelperForRoute({ helperId: info.helperId, helperName: info.helperName });
+        helperMatched = true;
+        break;
+      }
+    }
+    if (!helperMatched) {
+      const firstWithHelper = infos.find(info => info.helperId || info.helperName);
+      if (firstWithHelper) {
+        autoSelectHelperForRoute({ helperId: firstWithHelper.helperId, helperName: firstWithHelper.helperName });
+      } else {
+        setHelperId('');
+        setTempHelperName('');
+      }
+    }
+
+    // Auto-fill arrivalKm if an active/reopened audit for any selected map already has arrivalKm
+    if (arrivalKm === '' || arrivalKm === 0) {
+      const nextNormSet = new Set(next.map(m => normalizeMapCode(m).toUpperCase()));
+      const activeWithKm = audits.find(a => {
+        if (!a || !a.arrivalKm) return false;
+        const isOpen = a.status === 'em_aberto' || a.status === 'reconferencia' || a.reopeningRequested === true;
+        if (!isOpen) return false;
+        const aTokens = [
+          ...(a.unifiedMaps || []),
+          ...(a.routeMap ? a.routeMap.split(/[+,;]/) : [])
+        ].map(m => normalizeMapCode(m).toUpperCase()).filter(Boolean);
+        return aTokens.some(t => nextNormSet.has(t));
+      });
+      if (activeWithKm?.arrivalKm) {
+        setArrivalKm(activeWithKm.arrivalKm);
+      }
+    }
+  };
+
+  const handleClearUnifySelection = () => {
+    setSelectedRouteMaps([]);
+    syncFormFieldsFromSelectedMaps([]);
+  };
+
+  const selectedRouteMapsRef = useRef<string[]>(selectedRouteMaps);
+  selectedRouteMapsRef.current = selectedRouteMaps;
+
+  const selectMapForUnify = (mapCode: string) => {
+    const tokens = parseMapTokens(mapCode);
+    if (tokens.length === 0) return;
+
+    const current = selectedRouteMapsRef.current;
+    const next = [...current];
+    tokens.forEach(t => {
+      if (!next.some(m => normalizeMapCode(m).toUpperCase() === t)) {
+        next.push(t);
+      }
+    });
+    selectedRouteMapsRef.current = next;
+    setSelectedRouteMaps(next);
+    setMobileUnifyMode(true);
+    syncFormFieldsFromSelectedMaps(next);
+  };
+
+  const handleCardTouchStart = (mapCode: string, e: React.TouchEvent) => {
+    if (longPressTimerRef.current) {
+      clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+    const touch = e.touches?.[0];
+    if (!touch) return;
+    longPressStartPosRef.current = { x: touch.clientX, y: touch.clientY };
+    longPressTriggeredRef.current = false;
+
+    longPressTimerRef.current = setTimeout(() => {
+      longPressTimerRef.current = null;
+      longPressTriggeredRef.current = true;
+      try {
+        if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+          navigator.vibrate(35);
+        }
+      } catch {}
+      selectMapForUnify(mapCode);
+    }, 450);
+  };
+
+  const handleCardTouchMove = (e: React.TouchEvent) => {
+    if (!longPressTimerRef.current || !longPressStartPosRef.current) return;
+    const touch = e.touches?.[0];
+    if (!touch) return;
+    const dx = touch.clientX - longPressStartPosRef.current.x;
+    const dy = touch.clientY - longPressStartPosRef.current.y;
+    if (Math.hypot(dx, dy) > 10) {
+      clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+  };
+
+  const handleCardTouchEnd = () => {
+    if (longPressTimerRef.current) {
+      clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+    longPressStartPosRef.current = null;
+    if (longPressTriggeredRef.current) {
+      setTimeout(() => {
+        longPressTriggeredRef.current = false;
+      }, 350);
+    }
+  };
+
+  const handleCardContextMenu = (e: React.MouseEvent) => {
+    if (isMobileViewport || mobileUnifyMode || longPressTriggeredRef.current) {
+      e.preventDefault();
+    }
+  };
+
+  const handleAddMapTag = (value: string) => {
+    const parts = parseMapTokens(value);
     if (parts.length === 0) return;
 
-    setSelectedRouteMaps(prev => {
-      const next = [...prev];
-      parts.forEach(clean => {
-        if (!next.includes(clean)) {
-          next.push(clean);
-        }
-      });
-
-      // Update form fields automatically
-      setRouteMap(next.join(' + '));
-
-      // Update plates and driver based on selected maps
-      const plates = next.map(m => findMapInfo(m)?.plate).filter(Boolean) as string[];
-      const uniquePlates = Array.from(new Set(plates));
-      if (uniquePlates.length > 0) {
-        setPlate(uniquePlates.join(' / '));
+    const next = [...selectedRouteMapsRef.current];
+    parts.forEach(clean => {
+      if (!next.some(m => normalizeMapCode(m).toUpperCase() === clean)) {
+        next.push(clean);
       }
-
-      const firstInfo = findMapInfo(next[0]);
-      if (firstInfo) {
-        autoSelectDriverForRoute({ driverId: firstInfo.driverId, driverName: firstInfo.driverName });
-        if (!helperId) {
-          autoSelectHelperForRoute({ helperId: firstInfo.helperId, helperName: firstInfo.helperName });
-        }
-      }
-
-      // Also sync selectedRoutesForUnify
-      setSelectedRoutesForUnify(next);
-
-      return next;
     });
+    selectedRouteMapsRef.current = next;
+    setSelectedRouteMaps(next);
+    syncFormFieldsFromSelectedMaps(next);
   };
 
   const handleRemoveMapTag = (mapToRemove: string) => {
-    const cleanToRemove = mapToRemove.trim().toUpperCase();
-    setSelectedRouteMaps(prev => {
-      const next = prev.filter(m => m !== cleanToRemove);
-
-      // Update form fields automatically
-      setRouteMap(next.join(' + '));
-
-      if (next.length === 0) {
-        setPlate('');
-        setDriverId('');
-        setHelperId('');
-        setTempHelperName('');
-      } else {
-        const plates = next.map(m => findMapInfo(m)?.plate).filter(Boolean) as string[];
-        const uniquePlates = Array.from(new Set(plates));
-        setPlate(uniquePlates.join(' / '));
-
-        const firstInfo = findMapInfo(next[0]);
-        if (firstInfo) {
-          autoSelectDriverForRoute({ driverId: firstInfo.driverId, driverName: firstInfo.driverName });
-          autoSelectHelperForRoute({ helperId: firstInfo.helperId, helperName: firstInfo.helperName });
-        }
-      }
-
-      // Also sync selectedRoutesForUnify
-      setSelectedRoutesForUnify(next);
-
-      return next;
-    });
+    const cleanToRemove = normalizeMapCode(mapToRemove).toUpperCase() || mapToRemove.trim().toUpperCase();
+    const next = selectedRouteMapsRef.current.filter(
+      m => (normalizeMapCode(m).toUpperCase() || m.trim().toUpperCase()) !== cleanToRemove
+    );
+    selectedRouteMapsRef.current = next;
+    setSelectedRouteMaps(next);
+    syncFormFieldsFromSelectedMaps(next);
   };
 
   const handleToggleRouteMap = (mapCode: string) => {
-    const uppercaseMap = mapCode.trim().toUpperCase();
-    if (!uppercaseMap) return;
+    const tokens = parseMapTokens(mapCode);
+    if (tokens.length === 0) return;
 
-    setSelectedRouteMaps(prev => {
-      const isAlreadySelected = prev.includes(uppercaseMap);
-      let next: string[];
-      if (isAlreadySelected) {
-        next = prev.filter(m => m !== uppercaseMap);
-      } else {
-        next = [...prev, uppercaseMap];
-      }
-
-      // Automatically update plate, driver, helper based on the updated next list
-      if (next.length === 0) {
-        setRouteMap('');
-        setPlate('');
-        setDriverId('');
-        setHelperId('');
-        setTempHelperName('');
-      } else {
-        setRouteMap(next.join(' + '));
-
-        // Find plates of all selected routes
-        const plates = next.map(m => findMapInfo(m)?.plate).filter(Boolean) as string[];
-        const uniquePlates = Array.from(new Set(plates));
-        setPlate(uniquePlates.join(' / '));
-
-        // Find driver & helper of the first selected route
-        const firstInfo = findMapInfo(next[0]);
-        if (firstInfo) {
-          autoSelectDriverForRoute({ driverId: firstInfo.driverId, driverName: firstInfo.driverName });
-          autoSelectHelperForRoute({ helperId: firstInfo.helperId, helperName: firstInfo.helperName });
+    const current = selectedRouteMapsRef.current;
+    const prevNorms = new Set(current.map(m => normalizeMapCode(m).toUpperCase() || m.trim().toUpperCase()));
+    const allSelected = tokens.every(t => prevNorms.has(t));
+    let next: string[];
+    if (allSelected) {
+      const toRemove = new Set(tokens);
+      next = current.filter(m => !toRemove.has(normalizeMapCode(m).toUpperCase() || m.trim().toUpperCase()));
+    } else {
+      next = [...current];
+      tokens.forEach(t => {
+        if (!next.some(m => (normalizeMapCode(m).toUpperCase() || m.trim().toUpperCase()) === t)) {
+          next.push(t);
         }
-      }
+      });
+    }
 
-      // Also sync selectedRoutesForUnify
-      setSelectedRoutesForUnify(next);
-
-      return next;
-    });
+    selectedRouteMapsRef.current = next;
+    setSelectedRouteMaps(next);
+    syncFormFieldsFromSelectedMaps(next);
   };
 
-  const handleStartNewSession = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!routeMap || !plate || !arrivalKm) {
+  const runSessionStartOrUnify = (mapsOverride?: string[], triggeredFromUnifyBanner: boolean = false) => {
+    const rawMapsSource = mapsOverride && mapsOverride.length > 0
+      ? mapsOverride
+      : (selectedRouteMaps.length > 0 ? selectedRouteMaps : parseMapTokens(routeMap));
+
+    const pendingTypedParts = !mapsOverride && typedMapInput
+      ? parseMapTokens(typedMapInput)
+      : [];
+
+    const combinedSelectedMaps = Array.from(new Set([
+      ...rawMapsSource.flatMap(m => parseMapTokens(m)),
+      ...pendingTypedParts
+    ]));
+
+    if (combinedSelectedMaps.length === 0) {
+      alert('Por favor, selecione ou informe pelo menos um Mapa de Rota.');
+      return;
+    }
+
+    const targetMapsNorm = new Set(combinedSelectedMaps.map(m => normalizeMapCode(m).toUpperCase()));
+    const auditMatchesTarget = (a: AuditSession): boolean => {
+      const aTokens = [
+        ...(a.unifiedMaps || []),
+        ...(a.routeMap ? a.routeMap.split(/[+,;]/) : [])
+      ].map(m => normalizeMapCode(m).toUpperCase()).filter(Boolean);
+      return aTokens.some(t => targetMapsNorm.has(t));
+    };
+
+    // Resolve route metadata across all target maps
+    const infos = combinedSelectedMaps.map(m => findMapInfo(m)).filter(Boolean) as NonNullable<ReturnType<typeof findMapInfo>>[];
+    const uniqueInfoPlates = Array.from(new Set(infos.map(i => i.plate).filter(Boolean)));
+    const resolvedPlate = (plate && plate.trim()) ? plate : uniqueInfoPlates.join(' / ');
+
+    // Resolve driver/helper from form first, then fall back to existing active member audits or route info
+    const candidateMemberAudits = audits.filter(a => {
+      if (!a) return false;
+      const isClosedPermanent = (a.status === 'finalizado_ok' || a.status === 'finalizado_divergente' || (a.status as string) === 'fechado') && !a.reopeningRequested && !a.reopened;
+      return !isClosedPermanent && auditMatchesTarget(a);
+    });
+
+    let effectiveDriverId = driverId;
+    if (!effectiveDriverId) {
+      const auditWithRegDriver = candidateMemberAudits.find(a => isRegisteredCollabId(a.driverId));
+      if (auditWithRegDriver) {
+        effectiveDriverId = auditWithRegDriver.driverId;
+      } else {
+        for (const info of infos) {
+          const found = info.driverId && isRegisteredCollabId(info.driverId)
+            ? drivers.find(d => d.id === info.driverId)
+            : (info.driverName ? findRegisteredDriver(info.driverName, 'MOTORISTA') : null);
+          if (found) {
+            effectiveDriverId = found.id;
+            break;
+          }
+        }
+      }
+    }
+
+    let effectiveHelperId = helperId;
+    if (!effectiveHelperId) {
+      const auditWithRegHelper = candidateMemberAudits.find(a => isRegisteredCollabId(a.helperId));
+      if (auditWithRegHelper && auditWithRegHelper.helperId) {
+        effectiveHelperId = auditWithRegHelper.helperId;
+      } else {
+        for (const info of infos) {
+          const found = info.helperId && isRegisteredCollabId(info.helperId)
+            ? drivers.find(d => d.id === info.helperId)
+            : (info.helperName ? findRegisteredDriver(info.helperName, 'AJUDANTE') : null);
+          if (found) {
+            effectiveHelperId = found.id;
+            break;
+          }
+        }
+      }
+    }
+
+    const effectiveArrivalKm = (arrivalKm !== '' && Number(arrivalKm) > 0)
+      ? Number(arrivalKm)
+      : (candidateMemberAudits.find(a => a.arrivalKm && a.arrivalKm > 0)?.arrivalKm || 0);
+
+    const hasRegisteredFormDriver = isRegisteredCollabId(effectiveDriverId);
+    const hasRegisteredFormHelper = isRegisteredCollabId(effectiveHelperId);
+
+    // If triggered from the Unify banner and required fields (plate, arrivalKm, or registered collab) are still missing,
+    // populate the form cleanly and scroll straight to the form with clear guidance.
+    if (triggeredFromUnifyBanner) {
+      setSelectedRouteMaps(combinedSelectedMaps);
+      setSelectedRoutesForUnify(combinedSelectedMaps);
+      setRouteMap(combinedSelectedMaps.join(' + '));
+      if (resolvedPlate) setPlate(resolvedPlate);
+      if (effectiveDriverId && !driverId) setDriverId(effectiveDriverId);
+      if (effectiveHelperId && !helperId) setHelperId(effectiveHelperId);
+      if (effectiveArrivalKm > 0 && (arrivalKm === '' || arrivalKm === 0)) setArrivalKm(effectiveArrivalKm);
+
+      if (!resolvedPlate || effectiveArrivalKm <= 0 || (!hasRegisteredFormDriver && !hasRegisteredFormHelper)) {
+        const missingParts: string[] = [];
+        if (effectiveArrivalKm <= 0) missingParts.push('KM de Chegada');
+        if (!resolvedPlate) missingParts.push('Placa do Veículo');
+        if (!hasRegisteredFormDriver && !hasRegisteredFormHelper) missingParts.push('Motorista ou Ajudante cadastrado');
+        setUnifyFormHint(`Mapas unificados (${combinedSelectedMaps.join(' + ')}). Falta informar: ${missingParts.join(', ')} e clicar em "Iniciar Conferência Física".`);
+        const targetEl = document.getElementById('arrival-km-input') || document.getElementById('unify-form-section');
+        if (targetEl) {
+          targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          if (effectiveArrivalKm <= 0 && targetEl instanceof HTMLInputElement) {
+            setTimeout(() => targetEl.focus(), 250);
+          }
+        }
+        return;
+      }
+    }
+
+    if (!resolvedPlate || effectiveArrivalKm <= 0) {
       alert('Por favor, preencha os campos obrigatórios (Mapa, Placa e KM de Chegada).');
       return;
     }
 
-    const hasRegisteredFormDriver = isRegisteredCollabId(driverId);
-    const hasRegisteredFormHelper = isRegisteredCollabId(helperId);
     if (!hasRegisteredFormDriver && !hasRegisteredFormHelper) {
       alert('BLOQUEIO DE CONFERÊNCIA: O conferente não pode conferir sem colocar pelo menos um Motorista OU um Ajudante cadastrado na plataforma (ou um ou outro).');
       return;
     }
 
     // Validation checks for temporary registration requests
-    if (plate === 'solicitar_cadastro' && !tempPlate.trim()) {
+    if (resolvedPlate === 'solicitar_cadastro' && !tempPlate.trim()) {
       alert('Por favor, preencha a placa temporária do veículo solicitado.');
       return;
     }
-    if (driverId === 'solicitar_cadastro' && !tempDriverName.trim()) {
+    if (effectiveDriverId === 'solicitar_cadastro' && !tempDriverName.trim()) {
       alert('Por favor, preencha o nome do motorista temporário solicitado.');
       return;
     }
-    if (helperId === 'solicitar_cadastro' && !tempHelperName.trim()) {
+    if (effectiveHelperId === 'solicitar_cadastro' && !tempHelperName.trim()) {
       alert('Por favor, preencha o nome do ajudante temporário solicitado.');
       return;
     }
 
     // Handle temporary vehicle registration
-    let finalPlate = plate;
-    if (plate === 'solicitar_cadastro') {
+    let finalPlate = resolvedPlate;
+    if (resolvedPlate === 'solicitar_cadastro') {
       const plateClean = tempPlate.trim().toUpperCase();
       const existing = vehicles.find(v => v.plate === plateClean);
       if (!existing) {
@@ -1510,12 +1736,12 @@ export default function ConferenteView({
     }
 
     // Handle temporary driver and helper registrations (batch save to avoid state overwrites)
-    let finalDriverId = driverId || (hasRegisteredFormHelper ? 'temporario' : '');
-    let finalHelperId = helperId;
+    let finalDriverId = effectiveDriverId || (hasRegisteredFormHelper ? 'temporario' : '');
+    let finalHelperId = effectiveHelperId;
     let updatedDrivers = [...drivers];
     let driversChanged = false;
 
-    if (driverId === 'solicitar_cadastro') {
+    if (effectiveDriverId === 'solicitar_cadastro') {
       const nameClean = tempDriverName.trim().toUpperCase();
       const existing = drivers.find(d => d.name === nameClean && d.role === 'MOTORISTA');
       if (existing) {
@@ -1535,7 +1761,7 @@ export default function ConferenteView({
       }
     }
 
-    if (helperId === 'solicitar_cadastro') {
+    if (effectiveHelperId === 'solicitar_cadastro') {
       const nameClean = tempHelperName.trim().toUpperCase();
       const existing = drivers.find(d => d.name === nameClean && d.role === 'AJUDANTE');
       if (existing) {
@@ -1559,32 +1785,8 @@ export default function ConferenteView({
       onSaveDrivers(updatedDrivers);
     }
 
-    // Parse unifiedMaps from selectedRouteMaps + any pending typedMapInput
-    const pendingTypedParts = typedMapInput
-      ? typedMapInput.split(/[+,;]/).map(m => m.trim().toUpperCase()).filter(Boolean)
-      : [];
-    const combinedSelectedMaps = Array.from(new Set([
-      ...selectedRouteMaps.map(m => m.trim().toUpperCase()).filter(Boolean),
-      ...pendingTypedParts
-    ]));
-
-    let unifiedMaps = combinedSelectedMaps.length > 1 ? combinedSelectedMaps : undefined;
-    let finalRouteMap = routeMap.trim().toUpperCase();
-
-    if (combinedSelectedMaps.length > 0) {
-      finalRouteMap = combinedSelectedMaps.join(' + ');
-      if (combinedSelectedMaps.length > 1) {
-        unifiedMaps = combinedSelectedMaps;
-      }
-    } else if (finalRouteMap) {
-      const splitMaps = finalRouteMap.split(/[+,;]/).map(m => m.trim().toUpperCase()).filter(Boolean);
-      if (splitMaps.length > 1) {
-        unifiedMaps = splitMaps;
-        finalRouteMap = splitMaps.join(' + ');
-      } else {
-        unifiedMaps = undefined;
-      }
-    }
+    let unifiedMaps: string[] | undefined = combinedSelectedMaps.length > 1 ? combinedSelectedMaps : undefined;
+    let finalRouteMap = combinedSelectedMaps.join(' + ');
 
     // ENFORCE UNLOADING REQUIREMENT (DPO AMBEV)
     const isUnloaded = checkRouteIsUnloaded(finalRouteMap, finalPlate);
@@ -1601,27 +1803,22 @@ export default function ConferenteView({
       return;
     }
 
-    // Check if any map in finalRouteMap or unifiedMaps already has an active or reconferência session
-    const targetMaps = unifiedMaps && unifiedMaps.length > 0 ? unifiedMaps : [finalRouteMap];
-    const targetMapsUpper = targetMaps.map(m => m.trim().toUpperCase());
+    const targetMapsUpper = unifiedMaps && unifiedMaps.length > 0 ? unifiedMaps : [finalRouteMap];
 
     const matchingRoutesForDate = (importedRoutes || []).filter(r => {
       const rNorm = normalizeMapCode(r.routeMap).toUpperCase();
-      return targetMapsUpper.some(m => normalizeMapCode(m).toUpperCase() === rNorm || m === r.routeMap.toUpperCase());
+      return targetMapsNorm.has(rNorm) || targetMapsUpper.includes((r.routeMap || '').trim().toUpperCase());
     });
     const resolvedRouteDate = matchingRoutesForDate.find(r => r.routeDate)?.routeDate;
 
     // Prevent restarting a conference on a map that is already finalized and closed (without re-opening request)
     const isAlreadyClosed = audits.some(a => {
-      const normA = normalizeMapCode(a.routeMap).toUpperCase();
-      const isMatch = normA === finalRouteMap.toUpperCase() ||
-        targetMapsUpper.some(m => normA === normalizeMapCode(m).toUpperCase() || (a.unifiedMaps && a.unifiedMaps.map(normalizeMapCode).map(u => u.toUpperCase()).includes(normalizeMapCode(m).toUpperCase())));
-      if (!isMatch) return false;
+      if (!auditMatchesTarget(a)) return false;
       if (resolvedRouteDate) {
         const aDate = a.routeDate || a.arrivalDate || a.endTime?.split('T')[0] || a.startTime?.split('T')[0];
         if (aDate && aDate !== resolvedRouteDate) return false;
       }
-      return (a.status === 'finalizado_ok' || a.status === 'finalizado_divergente') && !a.reopeningRequested;
+      return (a.status === 'finalizado_ok' || a.status === 'finalizado_divergente') && !a.reopeningRequested && !a.reopened;
     });
 
     if (isAlreadyClosed) {
@@ -1629,37 +1826,62 @@ export default function ConferenteView({
       return;
     }
 
-    const existingActiveSession = audits.find(a => 
-      a.routeMap.toUpperCase() === finalRouteMap.toUpperCase() && 
-      (a.status === 'em_aberto' || a.status === 'reconferencia')
+    // Resume only if there is already a single exact session covering the exact same set of maps (and no other separate member audits to merge)
+    const activeMatchingAudits = audits.filter(a =>
+      (a.status === 'em_aberto' || a.status === 'reconferencia' || a.reopeningRequested === true) &&
+      (a.status as string) !== 'fechado' &&
+      auditMatchesTarget(a)
     );
 
-    if (existingActiveSession) {
-      alert(`Aviso: Já existe uma conferência física em andamento para o mapa ${finalRouteMap}. Retomando a sessão existente...`);
-      handleOpenSession(existingActiveSession);
-      // Clear form
-      setRouteMap('');
-      setSelectedRouteMaps([]);
-      setPlate('');
-      setExchangePlate('');
-      setDriverId('');
-      setHelperId('');
-      setArrivalKm('');
-      setSelectedRoutesForUnify([]);
-      setTempPlate('');
-      setTempDriverName('');
-      setTempHelperName('');
-      return;
+    if (activeMatchingAudits.length === 1) {
+      const onlyMatch = activeMatchingAudits[0];
+      const existingTokens = new Set([
+        ...(onlyMatch.unifiedMaps || []),
+        ...(onlyMatch.routeMap ? onlyMatch.routeMap.split(/[+,;]/) : [])
+      ].map(m => normalizeMapCode(m).toUpperCase()).filter(Boolean));
+      const sameExactSet =
+        existingTokens.size === targetMapsNorm.size &&
+        Array.from(targetMapsNorm).every(t => existingTokens.has(t));
+
+      if (sameExactSet && (onlyMatch.status === 'em_aberto' || onlyMatch.status === 'reconferencia')) {
+        alert(`Aviso: Já existe uma conferência física em andamento para o mapa ${onlyMatch.routeMap}. Retomando a sessão existente...`);
+        handleOpenSession(onlyMatch);
+        setRouteMap('');
+        setTypedMapInput('');
+        setSelectedRouteMaps([]);
+        setPlate('');
+        setExchangePlate('');
+        setDriverId('');
+        setHelperId('');
+        setArrivalKm('');
+        setSelectedRoutesForUnify([]);
+        setMobileUnifyMode(false);
+        setUnifyFormHint(null);
+        setTempPlate('');
+        setTempDriverName('');
+        setTempHelperName('');
+        return;
+      }
     }
 
-    // Search for an existing active/reconferencia audit among member maps to unify/update
-    const existingMemberAudit = audits.find(a => 
-      (a.status === 'em_aberto' || a.status === 'reconferencia') &&
-      (
-        targetMapsUpper.includes(a.routeMap.toUpperCase()) ||
-        (a.unifiedMaps && a.unifiedMaps.some(um => targetMapsUpper.includes(um.toUpperCase())))
-      )
-    );
+    const existingMemberAudit = activeMatchingAudits[0];
+
+    // Expand unifiedMaps to preserve any pre-existing member maps on merged audits
+    if (existingMemberAudit || activeMatchingAudits.length > 1) {
+      const expandedMapList = Array.from(new Set([
+        ...combinedSelectedMaps,
+        ...activeMatchingAudits.flatMap(a => [
+          ...(a.unifiedMaps || []),
+          ...(a.routeMap ? a.routeMap.split(/[+,;]/) : [])
+        ].map(m => normalizeMapCode(m).toUpperCase()).filter(Boolean))
+      ]));
+      if (expandedMapList.length > 1) {
+        unifiedMaps = expandedMapList;
+        finalRouteMap = expandedMapList.join(' + ');
+      }
+    }
+
+    const expandedMapsNorm = new Set((unifiedMaps || [finalRouteMap]).map(m => normalizeMapCode(m).toUpperCase()));
 
     // Initialize clean audit items & assets
     const assetsSource = activeAssets && activeAssets.length > 0 ? activeAssets : DEFAULT_ACTIVE_ASSETS;
@@ -1674,41 +1896,32 @@ export default function ConferenteView({
 
     // Initialize and combine exchanges from unified maps if present
     let initialExchanges: AuditExchangeItem[] = [];
-    if (unifiedMaps && unifiedMaps.length > 0) {
-      const combinedExchangesMap: { [key: string]: AuditExchangeItem } = {};
-      unifiedMaps.forEach(mapCode => {
-        const normM = normalizeMapCode(mapCode).toUpperCase();
-        const r = importedRoutes.find(route => {
-          const normR = normalizeMapCode(route.routeMap).toUpperCase();
-          return normR === normM || route.routeMap.toUpperCase().trim() === mapCode.toUpperCase().trim();
+    const exchangeMapsList = unifiedMaps && unifiedMaps.length > 0 ? unifiedMaps : [finalRouteMap];
+    const combinedExchangesMap: { [key: string]: AuditExchangeItem } = {};
+    exchangeMapsList.forEach(mapCode => {
+      const normM = normalizeMapCode(mapCode).toUpperCase();
+      const r = importedRoutes.find(route => {
+        const normR = normalizeMapCode(route.routeMap).toUpperCase();
+        return normR === normM || route.routeMap.toUpperCase().trim() === mapCode.toUpperCase().trim();
+      });
+      if (r && r.exchanges) {
+        r.exchanges.forEach(ex => {
+          const key = `${ex.productCode}_${ex.type}`;
+          if (combinedExchangesMap[key]) {
+            combinedExchangesMap[key].qty += ex.qty;
+          } else {
+            combinedExchangesMap[key] = { ...ex };
+          }
         });
-        if (r && r.exchanges) {
-          r.exchanges.forEach(ex => {
-            const key = `${ex.productCode}_${ex.type}`;
-            if (combinedExchangesMap[key]) {
-              combinedExchangesMap[key].qty += ex.qty;
-            } else {
-              combinedExchangesMap[key] = { ...ex };
-            }
-          });
-        }
-      });
-      initialExchanges = Object.values(combinedExchangesMap);
-    } else {
-      const matchingRoute = importedRoutes.find(r => {
-        const normR = normalizeMapCode(r.routeMap).toUpperCase();
-        const normFinal = normalizeMapCode(finalRouteMap).toUpperCase();
-        return normR === normFinal || r.routeMap.toUpperCase().trim() === finalRouteMap;
-      });
-      if (matchingRoute && matchingRoute.exchanges) {
-        initialExchanges = matchingRoute.exchanges;
-      } else {
-        initialExchanges = [];
       }
-    }
+    });
+    initialExchanges = Object.values(combinedExchangesMap);
 
-    const nonFinalMatchingRoutes = matchingRoutesForDate.filter(r => r.status !== 'fechado');
-    const candidateBlitzRoutes = nonFinalMatchingRoutes.length > 0 ? nonFinalMatchingRoutes : matchingRoutesForDate;
+    const expandedMatchingRoutes = (importedRoutes || []).filter(r =>
+      expandedMapsNorm.has(normalizeMapCode(r.routeMap).toUpperCase())
+    );
+    const nonFinalMatchingRoutes = expandedMatchingRoutes.filter(r => r.status !== 'fechado');
+    const candidateBlitzRoutes = nonFinalMatchingRoutes.length > 0 ? nonFinalMatchingRoutes : expandedMatchingRoutes;
     const isBlitzRoute = candidateBlitzRoutes.some(r => !!r.isBlitz && !r.isPernoite);
 
     const nowStr = new Date().toISOString();
@@ -1716,14 +1929,10 @@ export default function ConferenteView({
 
     if (existingMemberAudit) {
       const isReconferencia = existingMemberAudit.status === 'reconferencia';
+      const isReopeningFlow = Boolean(existingMemberAudit.reopeningRequested || existingMemberAudit.reopened);
 
-      // Merge items from any other member audits that are being combined so physical counts are preserved
-      const otherMemberAudits = audits.filter(a =>
-        a.id !== existingMemberAudit.id &&
-        (a.status === 'em_aberto' || a.status === 'reconferencia') &&
-        (targetMapsUpper.includes(a.routeMap.toUpperCase()) ||
-         (a.unifiedMaps && a.unifiedMaps.some(um => targetMapsUpper.includes(um.toUpperCase()))))
-      );
+      // Merge items, assets, refugos, and plates from any other member audits so physical counts are preserved
+      const otherMemberAudits = activeMatchingAudits.filter(a => a.id !== existingMemberAudit.id);
 
       let mergedItems = [...(existingMemberAudit.items || [])];
       otherMemberAudits.forEach(oma => {
@@ -1767,21 +1976,38 @@ export default function ConferenteView({
         });
       });
 
+      const mergedRefugos = [
+        ...(existingMemberAudit.refugos || []),
+        ...otherMemberAudits.flatMap(oma => oma.refugos || [])
+      ];
+
+      const mergedPlates = Array.from(new Set([
+        ...finalPlate.split('/').map(p => p.trim().toUpperCase()).filter(Boolean),
+        ...(existingMemberAudit.plate || '').split('/').map(p => p.trim().toUpperCase()).filter(Boolean),
+        ...otherMemberAudits.flatMap(oma => (oma.plate || '').split('/').map(p => p.trim().toUpperCase()).filter(Boolean))
+      ])).join(' / ');
+
       sessionToActivate = {
         ...existingMemberAudit,
         isBlitz: Boolean(existingMemberAudit.isBlitz || otherMemberAudits.some(oma => oma.isBlitz) || isBlitzRoute),
         items: mergedItems,
-        assets: mergedAssets,
+        assets: mergedAssets.length > 0 ? mergedAssets : initialAssets,
+        refugos: mergedRefugos.length > 0 ? mergedRefugos : existingMemberAudit.refugos,
         routeMap: finalRouteMap,
         unifiedMaps: unifiedMaps,
         routeDate: existingMemberAudit.routeDate || resolvedRouteDate,
-        plate: finalPlate.toUpperCase(),
+        plate: mergedPlates || finalPlate.toUpperCase(),
         exchangePlate: exchangePlate.trim().toUpperCase() || existingMemberAudit.exchangePlate,
         driverId: finalDriverId,
         helperId: finalHelperId || existingMemberAudit.helperId,
-        arrivalKm: Number(arrivalKm) || existingMemberAudit.arrivalKm,
+        arrivalKm: Number(effectiveArrivalKm) || existingMemberAudit.arrivalKm,
         exchanges: initialExchanges.length > 0 ? initialExchanges : existingMemberAudit.exchanges,
         status: isReconferencia ? 'reconferencia' : 'em_aberto',
+        reopened: isReopeningFlow ? true : existingMemberAudit.reopened,
+        pdfDownloaded: isReopeningFlow ? false : existingMemberAudit.pdfDownloaded,
+        baixaConcluida: isReopeningFlow ? false : existingMemberAudit.baixaConcluida,
+        closedAt: isReopeningFlow ? undefined : existingMemberAudit.closedAt,
+        surplusFlowStatus: isReopeningFlow ? undefined : existingMemberAudit.surplusFlowStatus,
         updatedAt: nowStr,
         lastUpdatedBy: currentUser.name,
         history: [
@@ -1790,20 +2016,15 @@ export default function ConferenteView({
             timestamp: nowStr,
             action: 'Conferência Unificada',
             user: currentUser.name,
-            details: `Mapas unificados na mesma conferência: ${finalRouteMap} (KM Chegada: ${arrivalKm})`
+            details: `Mapas unificados na mesma conferência: ${finalRouteMap} (KM Chegada: ${effectiveArrivalKm})`
           }
         ]
       };
 
-      // Filter out duplicate member audits if any, and place updated session
-      const updatedAuditsList = audits.map(a => a.id === existingMemberAudit.id ? sessionToActivate : a)
-        .filter(a => {
-          if (a.id === sessionToActivate.id) return true;
-          const isOtherMemberDuplicate = (a.status === 'em_aberto' || a.status === 'reconferencia') &&
-            (targetMapsUpper.includes(a.routeMap.toUpperCase()) ||
-             (a.unifiedMaps && a.unifiedMaps.some(um => targetMapsUpper.includes(um.toUpperCase()))));
-          return !isOtherMemberDuplicate;
-        });
+      const otherMemberIds = new Set(otherMemberAudits.map(oma => oma.id));
+      const updatedAuditsList = audits
+        .filter(a => !otherMemberIds.has(a.id))
+        .map(a => a.id === existingMemberAudit.id ? sessionToActivate : a);
 
       const matchedRoutesUpdated: ImportedRoute[] = [];
       let updatedRoutesList = importedRoutes;
@@ -1811,8 +2032,8 @@ export default function ConferenteView({
         updatedRoutesList = importedRoutes.map(r => {
           const normR = normalizeMapCode(r.routeMap).toUpperCase();
           const isMatched = r.routeMap.toUpperCase() === finalRouteMap ||
-            targetMapsUpper.includes(r.routeMap.toUpperCase()) ||
-            targetMapsUpper.some(m => normalizeMapCode(m).toUpperCase() === normR);
+            expandedMapsNorm.has(normR) ||
+            targetMapsUpper.includes(r.routeMap.toUpperCase());
           if (isMatched) {
             const newStatus: 'reconferir' | 'conferindo' = isReconferencia ? 'reconferir' : 'conferindo';
             const updatedR: ImportedRoute = { ...r, status: newStatus, updatedAt: nowStr };
@@ -1829,6 +2050,9 @@ export default function ConferenteView({
           ...matchedRoutesUpdated.map(r => ({ colName: 'importedRoutes', item: r }))
         ];
         saveTargetedBatchToFirestore(batchOps, 5000).catch(() => {});
+        otherMemberAudits.forEach(oma => {
+          deleteDocFromFirestore('audits', oma.id).catch(() => {});
+        });
       }
 
       onSaveAudits(updatedAuditsList);
@@ -1836,7 +2060,7 @@ export default function ConferenteView({
         onSaveImportedRoutes(updatedRoutesList);
       }
     } else {
-      const routeHelperNameFallback = matchingRoutesForDate.find(r => r.helperName)?.helperName?.trim().toUpperCase();
+      const routeHelperNameFallback = expandedMatchingRoutes.find(r => r.helperName)?.helperName?.trim().toUpperCase();
       const newSession: AuditSession = {
         id: 'aud_' + Date.now(),
         routeMap: finalRouteMap,
@@ -1847,7 +2071,7 @@ export default function ConferenteView({
         helperId: finalHelperId || undefined,
         tempDriverName: tempDriverName.trim() ? tempDriverName.trim().toUpperCase() : undefined,
         tempHelperName: tempHelperName.trim() ? tempHelperName.trim().toUpperCase() : (!finalHelperId ? routeHelperNameFallback : undefined),
-        arrivalKm: Number(arrivalKm),
+        arrivalKm: Number(effectiveArrivalKm),
         arrivalDate: new Date().toISOString().split('T')[0],
         routeDate: resolvedRouteDate,
         startTime: nowStr,
@@ -1867,7 +2091,7 @@ export default function ConferenteView({
             timestamp: nowStr,
             action: 'Conferência Física Iniciada',
             user: currentUser.name,
-            details: `KM Chegada: ${arrivalKm}${unifiedMaps && unifiedMaps.length > 0 ? ` (Unificados: ${unifiedMaps.join(', ')})` : ''}`
+            details: `KM Chegada: ${effectiveArrivalKm}${unifiedMaps && unifiedMaps.length > 0 ? ` (Unificados: ${unifiedMaps.join(', ')})` : ''}`
           }
         ]
       };
@@ -1879,8 +2103,8 @@ export default function ConferenteView({
         updatedRoutesList = importedRoutes.map(r => {
           const normR = normalizeMapCode(r.routeMap).toUpperCase();
           const isMatched = r.routeMap.toUpperCase() === finalRouteMap ||
+            expandedMapsNorm.has(normR) ||
             targetMapsUpper.includes(r.routeMap.toUpperCase()) ||
-            targetMapsUpper.some(m => normalizeMapCode(m).toUpperCase() === normR) ||
             (unifiedMaps && unifiedMaps.some(m => m.toUpperCase() === r.routeMap.toUpperCase() || normalizeMapCode(m).toUpperCase() === normR));
           if (isMatched) {
             const updatedR: ImportedRoute = { ...r, status: 'conferindo' as const, updatedAt: nowStr };
@@ -1907,7 +2131,7 @@ export default function ConferenteView({
 
     setLoadedSessionTime(sessionToActivate.updatedAt || nowStr);
     handleOpenSession(sessionToActivate);
-    
+
     // Clear form
     setRouteMap('');
     setTypedMapInput('');
@@ -1918,9 +2142,25 @@ export default function ConferenteView({
     setHelperId('');
     setArrivalKm('');
     setSelectedRoutesForUnify([]);
+    setMobileUnifyMode(false);
+    setUnifyFormHint(null);
     setTempPlate('');
     setTempDriverName('');
     setTempHelperName('');
+  };
+
+  const handleStartNewSession = (e: React.FormEvent) => {
+    e.preventDefault();
+    runSessionStartOrUnify(undefined, false);
+  };
+
+  const handleConfirmUnifySelectedMaps = () => {
+    const mapsToUnify = selectedRouteMaps.length > 0 ? selectedRouteMaps : selectedRoutesForUnify;
+    if (mapsToUnify.length < 2) {
+      alert('Selecione pelo menos 2 mapas para unificar na mesma conferência.');
+      return;
+    }
+    runSessionStartOrUnify(mapsToUnify, true);
   };
 
   const handleLoadDemoForm = () => {
@@ -3629,6 +3869,35 @@ export default function ConferenteView({
                 </h2>
               </div>
 
+              {pendingOrActiveAudits.length > 0 && (mobileUnifyMode || selectedRoutesForUnify.length > 0) && (
+                <div className="mb-4 bg-amber-50 border border-amber-300 p-3 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                  <div className="text-slate-800 font-medium">
+                    <span className="font-bold text-amber-900">
+                      {selectedRoutesForUnify.length} {selectedRoutesForUnify.length === 1 ? 'mapa selecionado' : 'mapas selecionados'}
+                    </span>
+                    {selectedRoutesForUnify.length > 0 ? `: ${selectedRoutesForUnify.join(' + ')}` : ' — toque nos mapas abaixo para selecionar'}
+                  </div>
+                  <div className="flex items-center gap-2 self-end sm:self-auto">
+                    <button
+                      type="button"
+                      onClick={handleClearUnifySelection}
+                      className="bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 font-bold px-2.5 py-1.5 rounded-lg text-[10px] uppercase cursor-pointer"
+                    >
+                      Cancelar
+                    </button>
+                    {selectedRoutesForUnify.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={handleConfirmUnifySelectedMaps}
+                        className="bg-slate-900 hover:bg-slate-800 text-amber-400 font-bold px-3 py-1.5 rounded-lg transition shadow-xs text-[10px] uppercase cursor-pointer"
+                      >
+                        Unificar Mapas ({selectedRoutesForUnify.length})
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
               {pendingOrActiveAudits.length === 0 ? (
                 <div className="text-center py-12 bg-slate-50 rounded-lg border border-dashed border-slate-300">
                   <ClipboardCheck className="h-12 w-12 text-slate-400 mx-auto mb-3" />
@@ -3639,17 +3908,34 @@ export default function ConferenteView({
                 <div className="space-y-4">
                   {pendingOrActiveAudits.map((audit) => {
                     const isReconferindo = audit.status === 'reconferencia';
+                    const isAuditSelected = isMapSelectedInUnify(audit.routeMap, selectedRouteMaps);
                     return (
                       <div 
                         key={audit.id}
-                        className={`p-5 rounded-xl border flex flex-col md:flex-row md:items-center justify-between transition-all ${
-                          isReconferindo 
+                        onTouchStart={(e) => handleCardTouchStart(audit.routeMap, e)}
+                        onTouchMove={handleCardTouchMove}
+                        onTouchEnd={handleCardTouchEnd}
+                        onTouchCancel={handleCardTouchEnd}
+                        onContextMenu={handleCardContextMenu}
+                        onClick={() => {
+                          if (longPressTriggeredRef.current) {
+                            longPressTriggeredRef.current = false;
+                            return;
+                          }
+                          if (mobileUnifyMode) {
+                            handleToggleRouteMap(audit.routeMap);
+                          }
+                        }}
+                        className={`p-5 rounded-xl border flex flex-col md:flex-row md:items-center justify-between transition-all select-none touch-manipulation ${
+                          isAuditSelected
+                            ? 'ring-2 ring-amber-500 border-amber-500 bg-amber-50/80 shadow-xs'
+                            : isReconferindo 
                             ? 'border-red-200 bg-red-50/40 hover:bg-red-50/60 shadow-xs' 
                             : 'border-slate-200 bg-white hover:bg-slate-50'
                         }`}
                       >
                         <div className="space-y-2">
-                          <div className="flex items-center space-x-2">
+                          <div className="flex items-center space-x-2 flex-wrap gap-y-1">
                             <span className="font-sans font-bold text-slate-900 text-base">
                               {audit.routeMap}
                             </span>
@@ -3706,18 +3992,28 @@ export default function ConferenteView({
                         <div className="mt-3 md:mt-0 flex flex-wrap items-center gap-2 shrink-0">
                           <button
                             type="button"
-                            onClick={() => handleToggleRouteMap(audit.routeMap)}
-                            className={`px-3 py-2 rounded-lg font-bold text-xs border transition-all cursor-pointer ${
-                              selectedRouteMaps.includes(audit.routeMap.toUpperCase())
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleToggleRouteMap(audit.routeMap);
+                            }}
+                            className={`${mobileUnifyMode || selectedRoutesForUnify.length > 0 ? 'inline-flex' : 'hidden sm:inline-flex'} px-3 py-2 rounded-lg font-bold text-xs border transition-all cursor-pointer ${
+                              isAuditSelected
                                 ? 'bg-amber-600 text-white border-amber-700 shadow-xs'
                                 : 'bg-slate-100 hover:bg-slate-200 text-slate-700 border-slate-300'
                             }`}
                             title="Marcar para unificar com outro mapa"
                           >
-                            {selectedRouteMaps.includes(audit.routeMap.toUpperCase()) ? '✓ Selecionado' : '+ Unificar'}
+                            {isAuditSelected ? '✓ Selecionado' : '+ Unificar'}
                           </button>
                           <button
-                            onClick={() => handleOpenSession(audit)}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              if (mobileUnifyMode) {
+                                handleToggleRouteMap(audit.routeMap);
+                                return;
+                              }
+                              handleOpenSession(audit);
+                            }}
                             className={`flex-grow md:flex-grow-0 flex items-center justify-center space-x-2 px-4 py-2 rounded-lg font-bold text-xs md:text-sm transition-all shadow-sm ${
                               audit.reopeningRequested
                                 ? 'bg-amber-600 hover:bg-amber-700 text-white'
@@ -3885,56 +4181,55 @@ export default function ConferenteView({
               {/* Mapas Importados e Reabertos Quick Fill Panel */}
               {openRoutesList.length > 0 && (
                 <div className="mb-5 bg-slate-50 border border-slate-200 rounded-xl p-3.5 space-y-2">
-                  <div className="flex justify-between items-center">
-                    <span className="text-[10px] font-bold text-slate-600 uppercase tracking-wider flex items-center space-x-1.5 font-mono">
-                      <span className="h-2 w-2 rounded-full bg-amber-500 animate-pulse" />
-                      <span>Veículos com Mapas em Aberto</span>
-                    </span>
-                    <span className="text-[10px] text-slate-500 font-semibold font-mono">
-                      {openRoutesList.length} abertos
-                    </span>
+                  <div className="flex flex-col gap-1">
+                    <div className="flex justify-between items-center">
+                      <span className="text-[10px] font-bold text-slate-600 uppercase tracking-wider flex items-center space-x-1.5 font-mono">
+                        <span className="h-2 w-2 rounded-full bg-amber-500 animate-pulse" />
+                        <span>Veículos com Mapas em Aberto</span>
+                      </span>
+                      <span className="text-[10px] text-slate-500 font-semibold font-mono">
+                        {openRoutesList.length} abertos
+                      </span>
+                    </div>
+                    {isMobileViewport && !mobileUnifyMode && selectedRoutesForUnify.length === 0 && (
+                      <p className="text-[10px] text-slate-500 font-medium sm:hidden">
+                        Aperte e segure um mapa para liberar a opção de unificar mapas.
+                      </p>
+                    )}
                   </div>
 
-                  {/* Unify Maps Button Banner */}
-                  {selectedRoutesForUnify.length > 1 && (
-                    <div className="bg-amber-50 border border-amber-200 p-3 rounded-lg flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                  {/* Unify Maps Button Banner (shows whenever 1+ map selected in mobileUnifyMode or 2+ maps selected) */}
+                  {(mobileUnifyMode || selectedRoutesForUnify.length > 1) && (
+                    <div className="bg-amber-50 border border-amber-300 p-3 rounded-lg flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
                       <div className="text-slate-700 font-medium">
-                        <span className="font-bold text-amber-800">{selectedRoutesForUnify.length} mapas</span> selecionados para unificar: {selectedRoutesForUnify.join(', ')}
+                        {selectedRoutesForUnify.length > 1 ? (
+                          <>
+                            <span className="font-bold text-amber-800">{selectedRoutesForUnify.length} mapas</span> selecionados para unificar: {selectedRoutesForUnify.join(' + ')}
+                          </>
+                        ) : (
+                          <>
+                            <span className="font-bold text-amber-800">Modo Unificação ativo:</span> {selectedRoutesForUnify.length === 1 ? `${selectedRoutesForUnify[0]} selecionado. Toque em outro mapa para unificar.` : 'Toque nos mapas abaixo para unificar.'}
+                          </>
+                        )}
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const normalizedSelected = selectedRoutesForUnify.map(m => m.trim().toUpperCase()).filter(Boolean);
-                          const firstRoute = openRoutesList.find(r =>
-                            r.routeMap.toUpperCase() === normalizedSelected[0] ||
-                            normalizeMapCode(r.routeMap).toUpperCase() === normalizeMapCode(normalizedSelected[0]).toUpperCase()
-                          );
-                          setSelectedRouteMaps(normalizedSelected);
-                          setRouteMap(normalizedSelected.join(' + '));
-                          const plates = normalizedSelected.map(m => {
-                            const mNorm = normalizeMapCode(m).toUpperCase();
-                            const r = openRoutesList.find(x => x.routeMap.toUpperCase() === m || normalizeMapCode(x.routeMap).toUpperCase() === mNorm);
-                            return r ? r.plate : '';
-                          }).filter(p => p !== '');
-                          const uniquePlates = Array.from(new Set(plates));
-                          setPlate(uniquePlates.join(' / '));
-                          if (firstRoute) {
-                            autoSelectDriverForRoute({ driverId: firstRoute.driverId, driverName: firstRoute.driverName });
-                            if (firstRoute.helperName) {
-                              const foundHelper = drivers.find(d => d.role === 'AJUDANTE' && d.name.toLowerCase() === firstRoute.helperName?.toLowerCase());
-                              if (foundHelper) setHelperId(foundHelper.id);
-                            }
-                          }
-                          const kmEl = document.getElementById('arrival-km-input');
-                          if (kmEl) {
-                            kmEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                            kmEl.focus();
-                          }
-                        }}
-                        className="bg-slate-900 hover:bg-slate-800 text-amber-400 font-bold px-3 py-1.5 rounded transition shadow-xs text-[10px] uppercase cursor-pointer self-end sm:self-auto"
-                      >
-                        Unificar no Formulário
-                      </button>
+                      <div className="flex items-center gap-2 self-end sm:self-auto">
+                        <button
+                          type="button"
+                          onClick={handleClearUnifySelection}
+                          className="bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 font-bold px-2.5 py-1.5 rounded transition text-[10px] uppercase cursor-pointer"
+                        >
+                          Cancelar
+                        </button>
+                        {selectedRoutesForUnify.length > 1 && (
+                          <button
+                            type="button"
+                            onClick={handleConfirmUnifySelectedMaps}
+                            className="bg-slate-900 hover:bg-slate-800 text-amber-400 font-bold px-3 py-1.5 rounded transition shadow-xs text-[10px] uppercase cursor-pointer"
+                          >
+                            Unificar Mapas ({selectedRoutesForUnify.length})
+                          </button>
+                        )}
+                      </div>
                     </div>
                   )}
                   <div className="flex flex-col gap-2">
@@ -3967,17 +4262,31 @@ export default function ConferenteView({
                         statusText = "Reconferir";
                       }
 
-                      const isSelected = selectedRouteMaps.includes(route.routeMap.toUpperCase());
+                      const isSelected = isMapSelectedInUnify(route.routeMap, selectedRouteMaps);
+                      const showMobileUnifyControls = !isMobileViewport || mobileUnifyMode || selectedRoutesForUnify.length > 0;
 
                       return (
                         <div
                           key={route.id}
-                          className={`w-full max-w-full text-left border text-xs p-3 sm:p-3.5 rounded-xl space-y-2 font-medium shadow-3xs transition-all duration-150 relative overflow-hidden box-border ${btnStyle} ${isSelected ? 'ring-2 ring-amber-500 border-amber-500 bg-amber-50/90' : ''}`}
+                          onTouchStart={(e) => handleCardTouchStart(route.routeMap, e)}
+                          onTouchMove={handleCardTouchMove}
+                          onTouchEnd={handleCardTouchEnd}
+                          onTouchCancel={handleCardTouchEnd}
+                          onContextMenu={handleCardContextMenu}
+                          className={`w-full max-w-full text-left border text-xs p-3 sm:p-3.5 rounded-xl space-y-2 font-medium shadow-3xs transition-all duration-150 relative overflow-hidden box-border select-none touch-manipulation ${btnStyle} ${isSelected ? 'ring-2 ring-amber-500 border-amber-500 bg-amber-50/90' : ''}`}
                         >
                           {/* Top Header Row */}
                           <div 
                             className="flex items-center justify-between gap-2 cursor-pointer hover:opacity-90 w-full min-w-0"
                             onClick={() => {
+                              if (longPressTriggeredRef.current) {
+                                longPressTriggeredRef.current = false;
+                                return;
+                              }
+                              if (mobileUnifyMode) {
+                                handleToggleRouteMap(route.routeMap);
+                                return;
+                              }
                               const isUnloaded = checkRouteIsUnloaded(route.routeMap, route.plate);
                               if (!isUnloaded) {
                                 handleOpenGuiaModal({
@@ -3994,10 +4303,11 @@ export default function ConferenteView({
                                 return;
                               }
                               if (isConferindo || isReconferir) {
+                                const rNorm = normalizeMapCode(route.routeMap).toUpperCase();
                                 const matchingAudit = audits.find(a =>
                                   (a.status === 'em_aberto' || a.status === 'reconferencia' || a.reopeningRequested === true) &&
-                                  (a.routeMap.toUpperCase() === route.routeMap.toUpperCase() ||
-                                   (a.unifiedMaps && a.unifiedMaps.some(m => m.toUpperCase() === route.routeMap.toUpperCase())))
+                                  (normalizeMapCode(a.routeMap).toUpperCase() === rNorm ||
+                                   (a.unifiedMaps && a.unifiedMaps.some(m => normalizeMapCode(m).toUpperCase() === rNorm)))
                                 );
                                 if (matchingAudit) {
                                   handleOpenSession(matchingAudit);
@@ -4005,29 +4315,18 @@ export default function ConferenteView({
                                 }
                               }
                               // Selecting a single route for conference
-                              const upper = route.routeMap.trim().toUpperCase();
-                              if (selectedRouteMaps.length === 1 && selectedRouteMaps[0] === upper) {
-                                setSelectedRouteMaps([]);
-                                setRouteMap('');
-                                setPlate('');
-                                setDriverId('');
-                                setHelperId('');
+                              const upper = normalizeMapCode(route.routeMap).toUpperCase() || route.routeMap.trim().toUpperCase();
+                              if (selectedRouteMaps.length === 1 && (normalizeMapCode(selectedRouteMaps[0]).toUpperCase() === upper)) {
+                                handleClearUnifySelection();
                               } else {
                                 setSelectedRouteMaps([upper]);
-                                setRouteMap(upper);
-                                setPlate(route.plate || '');
-                                if (route.driverId || route.driverName) {
-                                  autoSelectDriverForRoute({ driverId: route.driverId, driverName: route.driverName });
-                                } else {
-                                  setDriverId('');
-                                }
-                                autoSelectHelperForRoute({ helperId: (route as any).helperId, helperName: route.helperName });
+                                syncFormFieldsFromSelectedMaps([upper]);
                               }
                             }}
-                            title={route.audit ? "Clique para abrir e conferir este mapa" : "Clique para selecionar apenas este mapa"}
+                            title={mobileUnifyMode ? "Toque para selecionar/remover na unificação" : (route.audit ? "Clique para abrir e conferir este mapa" : "Clique para selecionar apenas este mapa")}
                           >
                             <div className="flex items-center space-x-2 min-w-0 flex-1 truncate">
-                              {(isPendente || isReabertura || isReconferir || isConferindo) && (
+                              {(isPendente || isReabertura || isReconferir || isConferindo || showMobileUnifyControls) && (
                                 <input
                                   type="checkbox"
                                   checked={isSelected}
@@ -4035,7 +4334,7 @@ export default function ConferenteView({
                                     e.stopPropagation();
                                     handleToggleRouteMap(route.routeMap);
                                   }}
-                                  className="h-4 w-4 rounded text-amber-500 border-slate-300 focus:ring-amber-500 cursor-pointer shrink-0"
+                                  className={`${showMobileUnifyControls ? 'block' : 'hidden sm:block'} h-4 w-4 rounded text-amber-500 border-slate-300 focus:ring-amber-500 cursor-pointer shrink-0`}
                                   title="Marcar para unificar com outro mapa"
                                 />
                               )}
@@ -4068,7 +4367,7 @@ export default function ConferenteView({
                                   Em Análise
                                 </span>
                               )}
-                              {(isPendente || isReabertura || isReconferir || isConferindo || route.audit || selectedRoutesForUnify.length > 0) && (
+                              {showMobileUnifyControls && (isPendente || isReabertura || isReconferir || isConferindo || route.audit || selectedRoutesForUnify.length > 0 || mobileUnifyMode) && (
                                 <button
                                   type="button"
                                   onClick={(e) => {
@@ -4143,7 +4442,20 @@ export default function ConferenteView({
                 </div>
               )}
  
-              <form onSubmit={handleStartNewSession} className="space-y-4">
+              <form id="unify-form-section" onSubmit={handleStartNewSession} className="space-y-4">
+                {unifyFormHint && (
+                  <div className="bg-amber-50 border border-amber-300 text-amber-900 rounded-lg p-3 text-xs font-medium flex items-start justify-between gap-2">
+                    <span>{unifyFormHint}</span>
+                    <button
+                      type="button"
+                      onClick={() => setUnifyFormHint(null)}
+                      className="text-amber-700 hover:text-amber-950 shrink-0 cursor-pointer"
+                      title="Fechar aviso"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                )}
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1">
                     Mapa de Rota <span className="text-red-500 font-extrabold">*</span>
