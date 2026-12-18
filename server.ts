@@ -4,9 +4,12 @@ import path from 'path';
 import fs from 'fs';
 import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI } from '@google/genai';
+import { mergeHistoricalDbDatasets, mergeIncrementalDbUpdate } from './src/utils/retroactiveRecovery.js';
 
 const PORT = 3000;
 const DB_FILE = path.join(process.cwd(), 'database.json');
+const BACKUP_FILE = path.join(process.cwd(), 'public', 'database_backup.json');
+const RETRO_FILE = path.join(process.cwd(), 'public', 'audits_retroativos_import.json');
 
 // Memory DB initialized from database.json if present
 let currentDb: Record<string, any> = {
@@ -31,6 +34,38 @@ let currentDb: Record<string, any> = {
   zeroBreakDeclarations: []
 };
 
+function readJsonIfExists(filePath: string) {
+  try {
+    if (fs.existsSync(filePath)) {
+      const raw = fs.readFileSync(filePath, 'utf-8').trim();
+      return raw ? JSON.parse(raw) : null;
+    }
+  } catch (err) {
+    console.warn(`[Database] Failed to parse ${filePath}:`, err);
+  }
+  return null;
+}
+
+function recoverHistoricalIntoCurrentDb(forceRecover: boolean = false) {
+  if (!forceRecover && currentDb._explicitlyReset === true) {
+    return null;
+  }
+  const backupRaw = readJsonIfExists(BACKUP_FILE);
+  const retroRaw = readJsonIfExists(RETRO_FILE);
+  if (!backupRaw && !retroRaw) return null;
+
+  const { db, stats } = mergeHistoricalDbDatasets(currentDb, backupRaw, retroRaw);
+  if (forceRecover || stats.addedAudits > 0 || stats.addedRoutes > 0 || stats.addedAlerts > 0 || stats.addedDrivers > 0) {
+    const cleanMerged = { ...db };
+    delete cleanMerged._explicitlyReset;
+    currentDb = { ...currentDb, ...cleanMerged };
+    saveDatabaseToFile();
+    console.log(`[Database] Historical recovery consolidated: +${stats.addedAudits} audits, +${stats.addedRoutes} routes, +${stats.addedAlerts} alerts, +${stats.addedDrivers} drivers (total audits: ${stats.audits}).`);
+    return stats;
+  }
+  return stats;
+}
+
 function loadDatabaseFromFile() {
   try {
     if (fs.existsSync(DB_FILE)) {
@@ -49,6 +84,11 @@ function loadDatabaseFromFile() {
   } catch (err) {
     console.error('[Database] Failed to read database.json, reinitializing with default state:', err);
     saveDatabaseToFile();
+  }
+
+  // Hydrate any missing historical/retroactive records unless platform was explicitly wiped
+  if ((currentDb.audits || []).length < 10 && currentDb._explicitlyReset !== true) {
+    recoverHistoricalIntoCurrentDb(false);
   }
 }
 
@@ -500,19 +540,31 @@ async function startServer() {
     }
   });
 
-  // POST /api/db - Write / merge database
+  // POST /api/db - Write / merge database safely (never blindly drops concurrent audits or Liga records)
   app.post('/api/db', (req, res) => {
     const { db } = req.body || {};
     if (db && typeof db === 'object') {
-      currentDb = {
-        ...currentDb,
-        ...db
-      };
+      const nextDb = mergeIncrementalDbUpdate(currentDb, db);
+      if (Array.isArray(nextDb.audits) && nextDb.audits.length > 0 && db._explicitlyReset !== true) {
+        delete nextDb._explicitlyReset;
+      }
+      currentDb = nextDb;
       saveDatabaseToFile();
       broadcastSSEUpdate({ db: currentDb });
       res.json({ success: true, db: currentDb });
     } else {
       res.status(400).json({ success: false, error: 'Invalid db payload' });
+    }
+  });
+
+  // POST /api/recover-historical - Consolidate historical & retroactive records into database.json
+  app.post('/api/recover-historical', (req, res) => {
+    try {
+      const stats = recoverHistoricalIntoCurrentDb(true);
+      broadcastSSEUpdate({ db: currentDb });
+      return res.json({ success: true, stats, db: currentDb });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message || 'Erro ao recuperar dados históricos' });
     }
   });
 

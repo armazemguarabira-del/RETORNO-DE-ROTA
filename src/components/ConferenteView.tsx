@@ -1,8 +1,9 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
-import { User, Driver, Vehicle, Product, ActiveAsset, AuditSession, AuditItem, AuditAssetItem, AuditExchangeItem, ReturnForecast, FiscalAlert, ImportedRoute, CarregamentoProcess, Empilhador, isTreatableAssetId, getAssetCode, getAssetCanonicalName, normalizeMapCode } from '../types';
+import { User, Driver, Vehicle, Product, ActiveAsset, AuditSession, AuditItem, AuditAssetItem, AuditExchangeItem, ReturnForecast, FiscalAlert, ImportedRoute, CarregamentoProcess, Empilhador, BlitzRefugoEntry, isTreatableAssetId, getAssetCode, getAssetCanonicalName, getAssetUnitCost, normalizeMapCode } from '../types';
 import { ImageDB, PhotoRecord } from '../imageDb';
 import { DEFAULT_ACTIVE_ASSETS } from '../data';
 import { isOfficiallyRegisteredDriver } from '../utils/refugoAnalytics';
+import { getAuditWorkDate, getLocalDateStr, getLastNonPernoiteVehicleGoalSummary, LastNonPernoiteVehicleGoalSummary, doesAuditBelongToConferente } from '../utils/ligaAnalytics';
 import { isClientFirebaseActive, saveDirectlyToFirestore, saveTargetedBatchToFirestore, deleteDocFromFirestore } from '../clientFirebase';
 import { 
   Play, ClipboardCheck, Search, Plus, Trash2, ArrowRight, AlertTriangle, 
@@ -75,8 +76,23 @@ const SessionStopwatch = React.memo(({
 
 const BLITZ_MIN_DURATION_MS = 10 * 60 * 1000;
 
+export function getActiveCountingDurationMs(session: {
+  totalCountingDurationMs?: number;
+  lastTimerStart?: string;
+  isSuspended?: boolean;
+} | null | undefined): number {
+  if (!session) return 0;
+  const baseMs = Math.max(0, Number(session.totalCountingDurationMs) || 0);
+  if (!session.isSuspended && session.lastTimerStart) {
+    const lastStartMs = new Date(session.lastTimerStart).getTime();
+    if (!isNaN(lastStartMs)) {
+      return baseMs + Math.max(0, Date.now() - lastStartMs);
+    }
+  }
+  return baseMs;
+}
+
 const BlitzCountdownTimer = React.memo(({
-  startTime,
   totalCountingDurationMs,
   lastTimerStart,
   isSuspended
@@ -87,17 +103,15 @@ const BlitzCountdownTimer = React.memo(({
   isSuspended?: boolean;
 }) => {
   const computeRemainingMs = () => {
-    const startMs = startTime ? new Date(startTime).getTime() : NaN;
-    const elapsedFromStart = !isNaN(startMs) ? Math.max(0, Date.now() - startMs) : 0;
-    const countingMs = (totalCountingDurationMs || 0) + (!isSuspended && lastTimerStart ? Math.max(0, Date.now() - new Date(lastTimerStart).getTime()) : 0);
-    const effectiveElapsed = Math.max(elapsedFromStart, countingMs);
-    return Math.max(0, BLITZ_MIN_DURATION_MS - effectiveElapsed);
+    const countingMs = getActiveCountingDurationMs({ totalCountingDurationMs, lastTimerStart, isSuspended });
+    return Math.max(0, BLITZ_MIN_DURATION_MS - countingMs);
   };
 
   const [remainingMs, setRemainingMs] = useState<number>(computeRemainingMs);
 
   useEffect(() => {
     setRemainingMs(computeRemainingMs());
+    if (isSuspended) return;
     const interval = setInterval(() => {
       const next = computeRemainingMs();
       setRemainingMs(next);
@@ -106,7 +120,7 @@ const BlitzCountdownTimer = React.memo(({
       }
     }, 1000);
     return () => clearInterval(interval);
-  }, [startTime, totalCountingDurationMs, lastTimerStart, isSuspended]);
+  }, [totalCountingDurationMs, lastTimerStart, isSuspended]);
 
   if (remainingMs <= 0) {
     return <span>00:00 (Liberado)</span>;
@@ -114,7 +128,7 @@ const BlitzCountdownTimer = React.memo(({
   const totalSec = Math.ceil(remainingMs / 1000);
   const mins = Math.floor(totalSec / 60).toString().padStart(2, '0');
   const secs = (totalSec % 60).toString().padStart(2, '0');
-  return <span>{mins}:{secs}</span>;
+  return <span>{mins}:{secs}{isSuspended ? ' (Pausado)' : ''}</span>;
 });
 
 function useIsMobileViewport(): boolean {
@@ -159,8 +173,94 @@ interface ConferenteViewProps {
   onSaveCarregamentos?: (carregamentos: CarregamentoProcess[]) => void;
   empilhadores?: Empilhador[];
   onSaveEmpilhadores?: (empilhadores: Empilhador[]) => void;
+  blitzEntries?: BlitzRefugoEntry[];
   onNavigateTab?: (tab: string) => void;
 }
+
+const ensureNormalizedSessionAssets = (
+  existingAssets: AuditAssetItem[] | undefined,
+  catalogAssets: ActiveAsset[] | undefined
+): AuditAssetItem[] => {
+  const mergedCatalogMap = new Map<string, ActiveAsset>();
+  const combinedCatalog = [...(catalogAssets || []), ...DEFAULT_ACTIVE_ASSETS];
+  combinedCatalog.forEach(ca => {
+    if (!ca) return;
+    const code = getAssetCode(ca.id, ca.name) || ca.id;
+    if (!mergedCatalogMap.has(code)) {
+      mergedCatalogMap.set(code, {
+        ...ca,
+        id: code,
+        name: getAssetCanonicalName(code) || ca.name,
+        cost: getAssetUnitCost(code, ca.name, ca.cost)
+      });
+    }
+  });
+
+  const byCode = new Map<string, AuditAssetItem>();
+  const hadExplicitCode = new Set<string>();
+
+  (existingAssets || []).forEach(a => {
+    if (!a) return;
+    const code = getAssetCode(a.assetId, a.assetName) || a.assetId;
+    hadExplicitCode.add(code);
+    const existing = byCode.get(code);
+    if (existing) {
+      byCode.set(code, {
+        ...existing,
+        physicalQty: (Number(existing.physicalQty) || 0) + (Number(a.physicalQty) || 0),
+        rePhysicalQty: (existing.rePhysicalQty !== undefined || a.rePhysicalQty !== undefined)
+          ? (Number(existing.rePhysicalQty ?? existing.physicalQty) || 0) + (Number(a.rePhysicalQty ?? a.physicalQty) || 0)
+          : undefined,
+        fiscalQty: (existing.fiscalQty !== undefined || a.fiscalQty !== undefined)
+          ? (Number(existing.fiscalQty) || 0) + (Number(a.fiscalQty) || 0)
+          : undefined
+      });
+    } else {
+      byCode.set(code, {
+        ...a,
+        assetId: code,
+        assetName: getAssetCanonicalName(code) || a.assetName,
+        cost: getAssetUnitCost(code, a.assetName, a.cost)
+      });
+    }
+  });
+
+  mergedCatalogMap.forEach((ca, code) => {
+    if (!byCode.has(code)) {
+      byCode.set(code, {
+        assetId: ca.id,
+        assetName: ca.name,
+        cost: ca.cost,
+        physicalQty: 0
+      });
+    }
+  });
+
+  // If 300ml/1L crate was counted while the corresponding bottle row was missing from the session, populate bottle count automatically
+  const crate300 = byCode.get('863059');
+  const bottle300 = byCode.get('198214');
+  if (crate300 && bottle300 && !hadExplicitCode.has('198214')) {
+    if ((Number(crate300.physicalQty) || 0) > 0) {
+      bottle300.physicalQty = (Number(crate300.physicalQty) || 0) * 23;
+    }
+    if (crate300.rePhysicalQty !== undefined) {
+      bottle300.rePhysicalQty = (Number(crate300.rePhysicalQty) || 0) * 23;
+    }
+  }
+
+  const crate1L = byCode.get('188005');
+  const bottle1L = byCode.get('188006');
+  if (crate1L && bottle1L && !hadExplicitCode.has('188006')) {
+    if ((Number(crate1L.physicalQty) || 0) > 0) {
+      bottle1L.physicalQty = (Number(crate1L.physicalQty) || 0) * 12;
+    }
+    if (crate1L.rePhysicalQty !== undefined) {
+      bottle1L.rePhysicalQty = (Number(crate1L.rePhysicalQty) || 0) * 12;
+    }
+  }
+
+  return Array.from(byCode.values());
+};
 
 export default function ConferenteView({
   currentUser,
@@ -182,6 +282,7 @@ export default function ConferenteView({
   onSaveCarregamentos,
   empilhadores = [],
   onSaveEmpilhadores,
+  blitzEntries = [],
   onNavigateTab
 }: ConferenteViewProps) {
   const registeredMotoristas = useMemo(
@@ -794,27 +895,84 @@ export default function ConferenteView({
 
   // Floating Bottle Calculator states
   const [isCalculatorOpen, setIsCalculatorOpen] = useState(false);
-  const [calc600, setCalc600] = useState<number | ''>('');
+  const [calc600Ambar, setCalc600Ambar] = useState<number | ''>('');
+  const [calc600Verde, setCalc600Verde] = useState<number | ''>('');
+  const [calc1L, setCalc1L] = useState<number | ''>('');
+  const [calc300, setCalc300] = useState<number | ''>('');
+  const [ligaLastVehicleModal, setLigaLastVehicleModal] = useState<LastNonPernoiteVehicleGoalSummary | null>(null);
 
   const handleApplyCalculator = () => {
     if (!activeSession) return;
     clearPendingDebouncedSave();
     const isRecon = activeSession.status === 'reconferencia';
+    const nowStr = new Date().toISOString();
+    const normalizedAssets = ensureNormalizedSessionAssets(activeSession.assets, activeAssets);
 
-    const updatedAssets = activeSession.assets.map(asset => {
+    const has600Ambar = calc600Ambar !== '';
+    const has600Verde = calc600Verde !== '';
+    const ambarCrates = has600Ambar ? Math.max(0, Math.round(Number(calc600Ambar) || 0)) : 0;
+    const verdeCrates = has600Verde ? Math.max(0, Math.round(Number(calc600Verde) || 0)) : 0;
+
+    const clearedDraftKeys: string[] = [];
+    const updatedAssets = normalizedAssets.map(asset => {
       const code = getAssetCode(asset.assetId, asset.assetName);
-      if (code === '899599' && calc600 !== '') {
-        const val = Number(calc600);
-        return isRecon ? { ...asset, rePhysicalQty: val } : { ...asset, physicalQty: val };
+      const setVal = (val: number) => {
+        clearedDraftKeys.push(`ag_${asset.assetId}`);
+        if (isRecon) {
+          return {
+            ...asset,
+            rePhysicalQty: val,
+            ...(asset.conferentePhysicalQty !== undefined || asset.fiscalEditedPhysical ? { conferenteRePhysicalQty: val } : {})
+          };
+        }
+        return { ...asset, physicalQty: val };
+      };
+
+      if (has600Ambar || has600Verde) {
+        if (code === '899599') {
+          return setVal(ambarCrates + verdeCrates);
+        }
+        if (code === '27983' && has600Ambar) {
+          return setVal(ambarCrates * 24);
+        }
+        if (code === '786238' && has600Verde) {
+          return setVal(verdeCrates * 24);
+        }
       }
-      if ((code === '786238' || code === '27983') && calc600 !== '') {
-        const val = Number(calc600) * 24;
-        return isRecon ? { ...asset, rePhysicalQty: val } : { ...asset, physicalQty: val };
+      if (calc1L !== '') {
+        if (code === '188005') {
+          return setVal(Math.max(0, Math.round(Number(calc1L) || 0)));
+        }
+        if (code === '188006') {
+          return setVal(Math.max(0, Math.round(Number(calc1L) || 0) * 12));
+        }
+      }
+      if (calc300 !== '') {
+        if (code === '863059') {
+          return setVal(Math.max(0, Math.round(Number(calc300) || 0)));
+        }
+        if (code === '198214') {
+          return setVal(Math.max(0, Math.round(Number(calc300) || 0) * 23));
+        }
       }
       return asset;
     });
 
-    const updatedSession = { ...activeSession, assets: updatedAssets };
+    if (clearedDraftKeys.length > 0) {
+      setRecountDrafts(prev => {
+        const next = { ...prev };
+        clearedDraftKeys.forEach(k => delete next[k]);
+        return next;
+      });
+    }
+
+    const updatedSession: AuditSession = {
+      ...activeSession,
+      assets: updatedAssets,
+      updatedAt: nowStr,
+      lastUpdatedBy: currentUser.name
+    };
+    setLoadedSessionTime(nowStr);
     setActiveSession(updatedSession);
     const updatedAudits = audits.map(a => a.id === activeSession.id ? updatedSession : a);
     onSaveAudits(updatedAudits);
@@ -872,12 +1030,7 @@ export default function ConferenteView({
   }, [activeSession?.refugos]);
 
   const getSessionElapsedMs = (session: AuditSession | null): number => {
-    if (!session) return 0;
-    const fallbackStart = session.startTime || session.history?.[0]?.timestamp || session.lastTimerStart;
-    const startMs = fallbackStart ? new Date(fallbackStart).getTime() : NaN;
-    const elapsedFromStart = !isNaN(startMs) ? Math.max(0, Date.now() - startMs) : 0;
-    const countingMs = (session.totalCountingDurationMs || 0) + (!session.isSuspended && session.lastTimerStart ? Math.max(0, Date.now() - new Date(session.lastTimerStart).getTime()) : 0);
-    return Math.max(elapsedFromStart, countingMs);
+    return getActiveCountingDurationMs(session);
   };
 
   const [isBlitzMinTimeReached, setIsBlitzMinTimeReached] = useState<boolean>(true);
@@ -886,18 +1039,21 @@ export default function ConferenteView({
       setIsBlitzMinTimeReached(true);
       return;
     }
-    const elapsed = getSessionElapsedMs(activeSession);
+    const elapsed = getActiveCountingDurationMs(activeSession);
     if (elapsed >= BLITZ_MIN_DURATION_MS) {
       setIsBlitzMinTimeReached(true);
       return;
     }
     setIsBlitzMinTimeReached(false);
+    if (activeSession.isSuspended || !activeSession.lastTimerStart) {
+      return;
+    }
     const remaining = BLITZ_MIN_DURATION_MS - elapsed + 100;
     const timer = setTimeout(() => {
       setIsBlitzMinTimeReached(true);
     }, remaining);
     return () => clearTimeout(timer);
-  }, [activeSession?.id, activeSession?.startTime, activeSession?.totalCountingDurationMs, isActiveSessionBlitz]);
+  }, [activeSession?.id, activeSession?.totalCountingDurationMs, activeSession?.lastTimerStart, activeSession?.isSuspended, isActiveSessionBlitz]);
 
   useEffect(() => {
     if (activeSessionId && activeSession) {
@@ -997,16 +1153,10 @@ export default function ConferenteView({
                               currentInAudits.lastUpdatedBy !== currentUser.name;
           
           if (!hasConflict) {
-            let mergedSession = { ...currentInAudits };
-            if (!mergedSession.assets || mergedSession.assets.length === 0) {
-              const assetsSource = activeAssets && activeAssets.length > 0 ? activeAssets : DEFAULT_ACTIVE_ASSETS;
-              mergedSession.assets = assetsSource.map(asset => ({
-                assetId: asset.id,
-                assetName: asset.name,
-                cost: asset.cost,
-                physicalQty: 0
-              }));
-            }
+            const mergedSession = {
+              ...currentInAudits,
+              assets: ensureNormalizedSessionAssets(currentInAudits.assets, activeAssets)
+            };
             setActiveSession(mergedSession);
             // Also keep loadedSessionTime updated if we seamlessly merged
             setLoadedSessionTime(currentInAudits.updatedAt);
@@ -1021,23 +1171,17 @@ export default function ConferenteView({
     }
   }, [audits, activeSession?.id, loadedSessionTime, currentUser.name, activeAssets]);
 
-  // Auto-repair empty assets array in activeSession for resilience
+  // Auto-repair empty or incomplete assets array (ensuring 198214 Garrafa 300ML, 188006 Garrafa 1L, etc. are always present)
   useEffect(() => {
-    if (activeSession && (!activeSession.assets || activeSession.assets.length === 0)) {
-      console.log("Repairing activeSession: assets array is empty or undefined");
-      const assetsSource = activeAssets && activeAssets.length > 0 ? activeAssets : DEFAULT_ACTIVE_ASSETS;
-      const initialAssets: AuditAssetItem[] = assetsSource.map(asset => ({
-        assetId: asset.id,
-        assetName: asset.name,
-        cost: asset.cost,
-        physicalQty: 0
-      }));
-      
-      const updatedSession = { ...activeSession, assets: initialAssets };
-      setActiveSession(updatedSession);
-      
-      const updatedAudits = audits.map(a => a.id === activeSession.id ? updatedSession : a);
-      onSaveAudits(updatedAudits);
+    if (activeSession) {
+      const normalized = ensureNormalizedSessionAssets(activeSession.assets, activeAssets);
+      if (normalized.length !== (activeSession.assets || []).length) {
+        console.log("Repairing activeSession: syncing missing canonical active assets");
+        const updatedSession = { ...activeSession, assets: normalized };
+        setActiveSession(updatedSession);
+        const updatedAudits = audits.map(a => a.id === activeSession.id ? updatedSession : a);
+        onSaveAudits(updatedAudits);
+      }
     }
   }, [activeSession?.id, activeAssets]);
 
@@ -1076,7 +1220,7 @@ export default function ConferenteView({
       }
       const activeForUser = audits.find(a => 
         (a.status === 'em_aberto' || a.status === 'reconferencia') && 
-        a.conferenteId === currentUser.id
+        doesAuditBelongToConferente(a, currentUser)
       );
       if (activeForUser) {
         handleOpenSession(activeForUser);
@@ -1132,17 +1276,8 @@ export default function ConferenteView({
       }
     }
 
-    // Ensure assets are populated
-    let initialAssets = latestAudit.assets;
-    if (!initialAssets || initialAssets.length === 0) {
-      const assetsSource = activeAssets && activeAssets.length > 0 ? activeAssets : DEFAULT_ACTIVE_ASSETS;
-      initialAssets = assetsSource.map(asset => ({
-        assetId: asset.id,
-        assetName: asset.name,
-        cost: asset.cost,
-        physicalQty: 0
-      }));
-    }
+    // Ensure complete canonical assets are populated (including 300ml crates & bottles)
+    let initialAssets = ensureNormalizedSessionAssets(latestAudit.assets, activeAssets);
 
     // Ensure items and assets preserve first count as rePhysicalQty if in reconferencia
     let initialItems = latestAudit.items || [];
@@ -1174,6 +1309,9 @@ export default function ConferenteView({
       isBlitz: effectiveIsBlitz,
       items: initialItems,
       status: isReopeningFlow && (latestAudit.status === 'finalizado_ok' || latestAudit.status === 'finalizado_divergente') ? 'em_aberto' : latestAudit.status,
+      conferenteId: latestAudit.conferenteId || currentUser.id,
+      conferenteUsername: latestAudit.conferenteUsername || currentUser.username,
+      checkerName: latestAudit.checkerName || currentUser.name,
       reopened: isReopeningFlow ? true : latestAudit.reopened,
       reopenedAt: isReopeningFlow ? (latestAudit.reopenedAt || nowStr) : latestAudit.reopenedAt,
       reopenedBy: isReopeningFlow ? (latestAudit.reopenedBy || latestAudit.reopeningRequestUser || currentUser.name) : latestAudit.reopenedBy,
@@ -1883,14 +2021,8 @@ export default function ConferenteView({
 
     const expandedMapsNorm = new Set((unifiedMaps || [finalRouteMap]).map(m => normalizeMapCode(m).toUpperCase()));
 
-    // Initialize clean audit items & assets
-    const assetsSource = activeAssets && activeAssets.length > 0 ? activeAssets : DEFAULT_ACTIVE_ASSETS;
-    const initialAssets: AuditAssetItem[] = assetsSource.map(asset => ({
-      assetId: asset.id,
-      assetName: asset.name,
-      cost: asset.cost,
-      physicalQty: 0
-    }));
+    // Initialize clean audit items & complete canonical assets (including 863059 & 198214)
+    const initialAssets: AuditAssetItem[] = ensureNormalizedSessionAssets([], activeAssets);
 
     const initialItems: AuditItem[] = [];
 
@@ -1955,10 +2087,11 @@ export default function ConferenteView({
         });
       });
 
-      let mergedAssets = [...(existingMemberAudit.assets || [])];
+      let mergedAssets = ensureNormalizedSessionAssets(existingMemberAudit.assets, activeAssets);
       otherMemberAudits.forEach(oma => {
         (oma.assets || []).forEach(oAsset => {
-          const aIdx = mergedAssets.findIndex(a => a.assetId === oAsset.assetId);
+          const oCode = getAssetCode(oAsset.assetId, oAsset.assetName);
+          const aIdx = mergedAssets.findIndex(a => getAssetCode(a.assetId, a.assetName) === oCode || a.assetId === oAsset.assetId);
           if (aIdx >= 0) {
             mergedAssets[aIdx] = {
               ...mergedAssets[aIdx],
@@ -1991,7 +2124,7 @@ export default function ConferenteView({
         ...existingMemberAudit,
         isBlitz: Boolean(existingMemberAudit.isBlitz || otherMemberAudits.some(oma => oma.isBlitz) || isBlitzRoute),
         items: mergedItems,
-        assets: mergedAssets.length > 0 ? mergedAssets : initialAssets,
+        assets: mergedAssets,
         refugos: mergedRefugos.length > 0 ? mergedRefugos : existingMemberAudit.refugos,
         routeMap: finalRouteMap,
         unifiedMaps: unifiedMaps,
@@ -2003,6 +2136,9 @@ export default function ConferenteView({
         arrivalKm: Number(effectiveArrivalKm) || existingMemberAudit.arrivalKm,
         exchanges: initialExchanges.length > 0 ? initialExchanges : existingMemberAudit.exchanges,
         status: isReconferencia ? 'reconferencia' : 'em_aberto',
+        conferenteId: existingMemberAudit.conferenteId || currentUser.id,
+        conferenteUsername: existingMemberAudit.conferenteUsername || currentUser.username,
+        checkerName: existingMemberAudit.checkerName || currentUser.name,
         reopened: isReopeningFlow ? true : existingMemberAudit.reopened,
         pdfDownloaded: isReopeningFlow ? false : existingMemberAudit.pdfDownloaded,
         baixaConcluida: isReopeningFlow ? false : existingMemberAudit.baixaConcluida,
@@ -2072,7 +2208,7 @@ export default function ConferenteView({
         tempDriverName: tempDriverName.trim() ? tempDriverName.trim().toUpperCase() : undefined,
         tempHelperName: tempHelperName.trim() ? tempHelperName.trim().toUpperCase() : (!finalHelperId ? routeHelperNameFallback : undefined),
         arrivalKm: Number(effectiveArrivalKm),
-        arrivalDate: new Date().toISOString().split('T')[0],
+        arrivalDate: getLocalDateStr(),
         routeDate: resolvedRouteDate,
         startTime: nowStr,
         lastTimerStart: nowStr,
@@ -2081,6 +2217,8 @@ export default function ConferenteView({
         isBlitz: isBlitzRoute,
         status: 'em_aberto',
         conferenteId: currentUser.id,
+        conferenteUsername: currentUser.username,
+        checkerName: currentUser.name,
         updatedAt: nowStr,
         lastUpdatedBy: currentUser.name,
         items: initialItems,
@@ -2328,7 +2466,11 @@ export default function ConferenteView({
     const updatedItems = activeSession.items.map(item => {
       if (item.productCode === code) {
         if (activeSession.status === 'reconferencia') {
-          return { ...item, rePhysicalQty: val };
+          return {
+            ...item,
+            rePhysicalQty: val,
+            ...(item.conferentePhysicalQty !== undefined || item.fiscalEditedPhysical ? { conferenteRePhysicalQty: val } : {})
+          };
         } else {
           return { ...item, physicalQty: val };
         }
@@ -2343,14 +2485,15 @@ export default function ConferenteView({
 
   const handleUpdateAssetQty = (assetId: string, val: number) => {
     if (!activeSession) return;
-    
-    const isRecon = activeSession.status === 'reconferencia';
-    
-    // Find name of current asset to accurately resolve its code
-    const currentAsset = activeSession.assets.find(a => a.assetId === assetId);
-    const code = currentAsset ? getAssetCode(assetId, currentAsset.assetName) : assetId;
 
-    // Determine target auto-updates
+    const safeVal = Math.max(0, Math.round(Number(val) || 0));
+    const isRecon = activeSession.status === 'reconferencia';
+    const nowStr = new Date().toISOString();
+
+    const normalizedAssets = ensureNormalizedSessionAssets(activeSession.assets, activeAssets);
+    const currentAsset = normalizedAssets.find(a => a.assetId === assetId) || activeSession.assets.find(a => a.assetId === assetId);
+    const code = currentAsset ? getAssetCode(currentAsset.assetId, currentAsset.assetName) : getAssetCode(assetId, '');
+
     let targetCodes: string[] = [];
     let multiplier = 1;
     if (code === '188005') {
@@ -2361,27 +2504,50 @@ export default function ConferenteView({
       multiplier = 23;
     }
 
-    const updatedAssets = activeSession.assets.map(asset => {
-      if (asset.assetId === assetId) {
-        if (isRecon) {
-          return { ...asset, rePhysicalQty: val };
-        } else {
-          return { ...asset, physicalQty: val };
-        }
-      }
-      
+    const clearedDraftIds: string[] = [];
+    const updatedAssets = normalizedAssets.map(asset => {
       const otherCode = getAssetCode(asset.assetId, asset.assetName);
-      if (targetCodes.includes(otherCode) || targetCodes.includes(asset.assetId)) {
+      if (asset.assetId === assetId || otherCode === code) {
         if (isRecon) {
-          return { ...asset, rePhysicalQty: val * multiplier };
-        } else {
-          return { ...asset, physicalQty: val * multiplier };
+          return {
+            ...asset,
+            rePhysicalQty: safeVal,
+            ...(asset.conferentePhysicalQty !== undefined || asset.fiscalEditedPhysical ? { conferenteRePhysicalQty: safeVal } : {})
+          };
         }
+        return { ...asset, physicalQty: safeVal };
+      }
+
+      if (targetCodes.includes(otherCode) || targetCodes.includes(asset.assetId)) {
+        clearedDraftIds.push(`ag_${asset.assetId}`);
+        const calcQty = safeVal * multiplier;
+        if (isRecon) {
+          return {
+            ...asset,
+            rePhysicalQty: calcQty,
+            ...(asset.conferentePhysicalQty !== undefined || asset.fiscalEditedPhysical ? { conferenteRePhysicalQty: calcQty } : {})
+          };
+        }
+        return { ...asset, physicalQty: calcQty };
       }
       return asset;
     });
 
-    const updatedSession = { ...activeSession, assets: updatedAssets };
+    if (isRecon && clearedDraftIds.length > 0) {
+      setRecountDrafts(prev => {
+        const next = { ...prev };
+        clearedDraftIds.forEach(k => delete next[k]);
+        return next;
+      });
+    }
+
+    const updatedSession: AuditSession = {
+      ...activeSession,
+      assets: updatedAssets,
+      updatedAt: nowStr,
+      lastUpdatedBy: currentUser.name
+    };
+    setLoadedSessionTime(nowStr);
     setActiveSession(updatedSession);
     scheduleDebouncedAuditSave(updatedSession);
   };
@@ -2476,7 +2642,7 @@ export default function ConferenteView({
       const mins = Math.floor(remainingSec / 60).toString().padStart(2, '0');
       const secs = (remainingSec % 60).toString().padStart(2, '0');
       setShowBlitzModal(false);
-      alert(`TEMPO MÍNIMO DE BLITZ (10 MINUTOS): Este mapa está em Blitz de Refugo e só pode ser encaminhado para análise após 10 minutos do início da conferência. Aguarde ${mins}:${secs}.`);
+      alert(`TEMPO MÍNIMO DE BLITZ (10 MINUTOS): Este veículo sorteado na Blitz permanece travado por 10 minutos completos de conferência ativa. Aguarde ${mins}:${secs}.`);
       return;
     }
 
@@ -2548,6 +2714,7 @@ export default function ConferenteView({
         activeSession.surplusFlowStatus === 'BAIXADO'
       );
 
+      const normalizedFinalAssets = ensureNormalizedSessionAssets(activeSession.assets, activeAssets);
       const finalizedSession: AuditSession = {
         ...activeSession,
         isBlitz: true,
@@ -2555,7 +2722,11 @@ export default function ConferenteView({
         blitzAvariasFound: refugosTotal,
         refugos: updatedRefugos,
         items: getMergedFinalItems(activeSession),
+        assets: normalizedFinalAssets,
         status: nextStatus,
+        conferenteId: (currentUser.role === 'conferente' || !activeSession.conferenteId) ? currentUser.id : activeSession.conferenteId,
+        conferenteUsername: (currentUser.role === 'conferente' || !activeSession.conferenteUsername) ? currentUser.username : activeSession.conferenteUsername,
+        checkerName: (currentUser.role === 'conferente' || !activeSession.checkerName) ? currentUser.name : activeSession.checkerName,
         reopened: wasReopenedFlow ? true : activeSession.reopened,
         reopenedAt: wasReopenedFlow ? (activeSession.reopenedAt || now) : activeSession.reopenedAt,
         reopenedBy: wasReopenedFlow ? (activeSession.reopenedBy || activeSession.reopeningRequestUser || currentUser.name) : activeSession.reopenedBy,
@@ -2650,7 +2821,20 @@ export default function ConferenteView({
       setShowBlitzModal(false);
       setIsFinishingAudit(false);
 
-      if (syncRes.syncedToServer) {
+      const goalDateStr = getAuditWorkDate(finalizedSession) || getLocalDateStr();
+      const goalSummary = !finalizedSession.isPernoite
+        ? getLastNonPernoiteVehicleGoalSummary({
+            dateStr: goalDateStr,
+            userObj: currentUser,
+            audits: finalAudits,
+            importedRoutes: updatedRoutes || [],
+            blitzEntries
+          })
+        : null;
+
+      if (goalSummary && goalSummary.isLastNonPernoiteCompleted) {
+        setLigaLastVehicleModal(goalSummary);
+      } else if (syncRes.syncedToServer) {
         alert(`Conferência e Blitz finalizadas com sucesso! (${refugosTotal} un de refugo apontadas). Rota ${activeSession.routeMap} enviada imediatamente para conciliação fiscal.`);
       } else {
         alert(`Conferência e Blitz salvas no dispositivo! Aguardando estabilização da internet para aparecer na conciliação fiscal da rota ${activeSession.routeMap}.`);
@@ -2703,7 +2887,7 @@ export default function ConferenteView({
         const remainingSec = Math.ceil((BLITZ_MIN_DURATION_MS - elapsedMs) / 1000);
         const mins = Math.floor(remainingSec / 60).toString().padStart(2, '0');
         const secs = (remainingSec % 60).toString().padStart(2, '0');
-        alert(`BLOQUEIO DE TEMPO DA BLITZ DE REFUGO: Para garantir o rebatimento completo das caixas, você só pode encaminhar para análise 10 minutos após iniciar a conferência.\n\nTempo restante: ${mins}:${secs}`);
+        alert(`BLOQUEIO DE TEMPO DA BLITZ DE REFUGO: Os veículos sorteados na Blitz permanecem travados por 10 minutos completos de conferência ativa antes de encaminhar para análise.\n\nTempo restante: ${mins}:${secs}`);
         return;
       }
 
@@ -2782,12 +2966,17 @@ export default function ConferenteView({
         activeSession.surplusFlowStatus === 'BAIXADO'
       );
 
+      const normalizedFinalAssets = ensureNormalizedSessionAssets(activeSession.assets, activeAssets);
       const updatedSession: AuditSession = {
         ...activeSession,
         isBlitz: isActiveSessionBlitz ? true : activeSession.isBlitz,
         blitzAvariasFound: isActiveSessionBlitz ? refugosTotal : activeSession.blitzAvariasFound,
         items: getMergedFinalItems(activeSession),
+        assets: normalizedFinalAssets,
         status: nextStatus,
+        conferenteId: (currentUser.role === 'conferente' || !activeSession.conferenteId) ? currentUser.id : activeSession.conferenteId,
+        conferenteUsername: (currentUser.role === 'conferente' || !activeSession.conferenteUsername) ? currentUser.username : activeSession.conferenteUsername,
+        checkerName: (currentUser.role === 'conferente' || !activeSession.checkerName) ? currentUser.name : activeSession.checkerName,
         reopened: wasReopenedFlow ? true : activeSession.reopened,
         reopenedAt: wasReopenedFlow ? (activeSession.reopenedAt || now) : activeSession.reopenedAt,
         reopenedBy: wasReopenedFlow ? (activeSession.reopenedBy || activeSession.reopeningRequestUser || currentUser.name) : activeSession.reopenedBy,
@@ -2888,7 +3077,20 @@ export default function ConferenteView({
 
       setIsFinishingAudit(false);
 
-      if (syncRes.syncedToServer) {
+      const goalDateStr = getAuditWorkDate(updatedSession) || getLocalDateStr();
+      const goalSummary = !updatedSession.isPernoite
+        ? getLastNonPernoiteVehicleGoalSummary({
+            dateStr: goalDateStr,
+            userObj: currentUser,
+            audits: updatedAudits,
+            importedRoutes: updatedRoutes || [],
+            blitzEntries
+          })
+        : null;
+
+      if (goalSummary && goalSummary.isLastNonPernoiteCompleted) {
+        setLigaLastVehicleModal(goalSummary);
+      } else if (syncRes.syncedToServer) {
         alert(`${actionText} com sucesso! Enviado imediatamente para conciliação do Auxiliar de Armazém/Logística.`);
       } else {
         alert(`${actionText} salva localmente no aparelho! Assim que o sinal de internet estabilizar, ela aparecerá automaticamente para o Auxiliar de Armazém/Logística.`);
@@ -3735,11 +3937,11 @@ export default function ConferenteView({
               type="button"
               onClick={() => onNavigateTab && onNavigateTab('liga')}
               className="w-full md:w-auto bg-amber-500 hover:bg-amber-400 active:scale-95 text-slate-950 font-black text-xs sm:text-sm px-4 py-3 rounded-xl shadow-lg border-2 border-amber-300 flex items-center justify-center space-x-2 transition cursor-pointer"
-              title="Acompanhar Meu Desempenho, 5S e Blitz de Refugo na Liga DPO"
+              title="Acompanhar Meu Desempenho, Acuracidade, Tempo Médio e Blitz de Refugo na Liga DPO"
             >
               <Trophy className="h-4 w-4 sm:h-5 sm:w-5 fill-slate-950 text-slate-950 shrink-0" />
               <span>Ver Minha Liga DPO</span>
-              <span className="bg-slate-950 text-amber-400 text-[10px] font-black px-2 py-0.5 rounded-full ml-1 uppercase">6 Pts</span>
+              <span className="bg-slate-950 text-amber-400 text-[10px] font-black px-2 py-0.5 rounded-full ml-1 uppercase">5 Pts</span>
             </button>
           </div>
         </div>
@@ -3857,6 +4059,77 @@ export default function ConferenteView({
                 </div>
               </div>
             </div>
+
+            {/* MENSAGEM DE METAS NO ÚLTIMO VEÍCULO NÃO-PERNOITE DO DIA */}
+            {(() => {
+              const todayDate = getLocalDateStr();
+              const summary = getLastNonPernoiteVehicleGoalSummary({
+                dateStr: todayDate,
+                userObj: currentUser,
+                audits,
+                importedRoutes,
+                blitzEntries
+              });
+              if (!summary.isLastNonPernoiteCompleted) return null;
+
+              return (
+                <div
+                  id="last_non_pernoite_goals_banner"
+                  className={`rounded-xl border-2 p-4 sm:p-5 shadow-sm space-y-3 ${
+                    summary.allGoalsMet
+                      ? 'bg-emerald-50 border-emerald-300 text-emerald-950'
+                      : 'bg-amber-50 border-amber-300 text-amber-950'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center space-x-2">
+                      <Trophy className={`h-5 w-5 ${summary.allGoalsMet ? 'text-emerald-600' : 'text-amber-600'}`} />
+                      <div>
+                        <h4 className="font-sans font-black text-xs sm:text-sm uppercase tracking-wide">
+                          {summary.allGoalsMet
+                            ? 'Metas Atingidas no Último Veículo (Não Pernoite)!'
+                            : `Resumo das 3 Metas no Último Veículo (Não Pernoite): ${summary.goalsMetCount} de 3 Atingidas`}
+                        </h4>
+                        {summary.lastVehicle && (
+                          <span className="text-[11px] font-semibold opacity-80 block">
+                            Último carro não pernoite: {summary.lastVehicle.routeMap} ({summary.lastVehicle.plate})
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => onNavigateTab && onNavigateTab('liga')}
+                      className="text-xs font-extrabold underline cursor-pointer"
+                    >
+                      Ver Guia Liga
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    {summary.goals.map(g => (
+                      <div
+                        key={g.key}
+                        className={`p-2.5 rounded-lg border text-xs flex items-center justify-between ${
+                          g.passed
+                            ? 'bg-white border-emerald-200 text-emerald-900'
+                            : 'bg-white border-red-200 text-red-900'
+                        }`}
+                      >
+                        <div>
+                          <div className="font-extrabold">{g.label}</div>
+                          <div className="text-[10px] text-slate-500">{g.valueText}</div>
+                        </div>
+                        <span className={`text-[10px] font-black uppercase px-2 py-0.5 rounded ${
+                          g.passed ? 'bg-emerald-100 text-emerald-800' : 'bg-red-100 text-red-800'
+                        }`}>
+                          {g.passed ? 'Atingiu' : 'Não Atingiu'}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              );
+            })()}
 
             {/* PENDING AUDITS LIST */}
             <div className="bg-white rounded-xl shadow-sm border border-slate-200 p-6">
@@ -4823,7 +5096,7 @@ export default function ConferenteView({
                       🚨 VEÍCULO EM BLITZ DE REFUGO OBRIGATÓRIA 🚨
                     </strong>
                     <p className="text-xs text-slate-700 mt-1 leading-relaxed">
-                      Este mapa está marcado em <strong>Blitz de Refugo</strong>. É obrigatório realizar o apontamento de refugo na seção <strong>"Refugo & Avarias de Ativos de Giro"</strong> e aguardar no mínimo <strong>10 minutos após iniciar a conferência</strong> para encaminhar para análise.
+                      Este mapa está marcado em <strong>Blitz de Refugo</strong>. É obrigatório realizar o apontamento de refugo na seção <strong>"Refugo & Avarias de Ativos de Giro"</strong> e permanecer travado por no mínimo <strong>10 minutos de conferência ativa</strong> para encaminhar para análise.
                     </p>
                   </div>
                 </div>
@@ -4884,6 +5157,59 @@ export default function ConferenteView({
               </div>
             </div>
           )}
+
+          {/* Banner Informativo quando este for o Último Veículo Não-Pernoite do Dia */}
+          {!activeSession.isPernoite && (() => {
+            const sessionDateStr = activeSession.routeDate || activeSession.arrivalDate || getLocalDateStr();
+            const liveSummary = getLastNonPernoiteVehicleGoalSummary({
+              dateStr: sessionDateStr,
+              userObj: currentUser,
+              audits,
+              importedRoutes,
+              blitzEntries
+            });
+            const sessionTokens = (activeSession.unifiedMaps && activeSession.unifiedMaps.length > 0
+              ? activeSession.unifiedMaps
+              : (activeSession.routeMap || '').split(/[+,;]/)
+            ).map(m => normalizeMapCode(m).toUpperCase()).filter(Boolean);
+            const isThisLastPending =
+              liveSummary.isLastNonPernoiteInProgress &&
+              liveSummary.pendingLastRoute &&
+              sessionTokens.includes(normalizeMapCode(liveSummary.pendingLastRoute.routeMap).toUpperCase());
+
+            if (!isThisLastPending) return null;
+
+            return (
+              <div className="bg-indigo-50 border-l-4 border-indigo-600 rounded-xl p-4 text-slate-900 space-y-2.5" id="active_last_non_pernoite_banner">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center space-x-2">
+                    <Trophy className="h-5 w-5 text-indigo-600 shrink-0" />
+                    <strong className="text-indigo-950 font-sans text-xs sm:text-sm uppercase tracking-wide">
+                      Último Veículo do Dia (Não Pernoite) • Parcial das 3 Metas da Liga
+                    </strong>
+                  </div>
+                  <span className="text-[10px] font-black uppercase bg-indigo-100 text-indigo-800 px-2 py-0.5 rounded">
+                    {liveSummary.goalsMetCount} / 3 metas atingidas até agora
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
+                  {liveSummary.goals.map(g => (
+                    <div key={g.key} className="bg-white rounded-lg border border-indigo-100 px-3 py-2 flex items-center justify-between">
+                      <div>
+                        <span className="font-bold text-slate-800 block">{g.label}</span>
+                        <span className="text-[10px] text-slate-500">{g.valueText}</span>
+                      </div>
+                      <span className={`text-[10px] font-black uppercase px-1.5 py-0.5 rounded ${
+                        g.passed ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'
+                      }`}>
+                        {g.passed ? 'Atingida' : 'Pendente'}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            );
+          })()}
 
           {/* Dual Category Grid: PA and AG */}
           {(!isRegisteredCollabId(activeSession.driverId) && !isRegisteredCollabId(activeSession.helperId)) ? (
@@ -5870,6 +6196,47 @@ export default function ConferenteView({
                           <span className="font-sans font-semibold text-slate-800 text-xs block pt-1">
                             {canonicalName}
                           </span>
+                          {mappedCode === '863059' && (
+                            <span className="text-[10px] font-bold text-indigo-600 block">
+                              Auto: x23 Garrafa 300ML ({((activeSession.status === 'reconferencia' ? (asset.rePhysicalQty ?? asset.physicalQty) : asset.physicalQty) || 0) * 23} un)
+                            </span>
+                          )}
+                          {mappedCode === '188005' && (
+                            <span className="text-[10px] font-bold text-indigo-600 block">
+                              Auto: x12 Garrafa 1L ({((activeSession.status === 'reconferencia' ? (asset.rePhysicalQty ?? asset.physicalQty) : asset.physicalQty) || 0) * 12} un)
+                            </span>
+                          )}
+                          {mappedCode === '899599' && (() => {
+                            const crateQty = (activeSession.status === 'reconferencia' ? (asset.rePhysicalQty ?? asset.physicalQty) : asset.physicalQty) || 0;
+                            if (crateQty <= 0) {
+                              return (
+                                <span className="text-[10px] font-semibold text-slate-500 block">
+                                  x24 garrafas/cx (escolha Âmbar ou Verde após digitar)
+                                </span>
+                              );
+                            }
+                            return (
+                              <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                                <span className="text-[10px] font-bold text-indigo-600">
+                                  x24 = {crateQty * 24} un:
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => handleUpdateAssetQty('27983', crateQty * 24)}
+                                  className="text-[9px] font-extrabold px-1.5 py-0.5 rounded bg-amber-100 hover:bg-amber-200 text-amber-900 border border-amber-300 cursor-pointer"
+                                >
+                                  Aplicar Âmbar
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleUpdateAssetQty('786238', crateQty * 24)}
+                                  className="text-[9px] font-extrabold px-1.5 py-0.5 rounded bg-emerald-100 hover:bg-emerald-200 text-emerald-900 border border-emerald-300 cursor-pointer"
+                                >
+                                  Aplicar Verde
+                                </button>
+                              </div>
+                            );
+                          })()}
                         </div>
 
                         <div className="flex items-center space-x-3">
@@ -6213,7 +6580,7 @@ export default function ConferenteView({
                       </div>
                       <div className={isBlitzMinTimeReached ? 'text-emerald-700 font-bold' : 'text-amber-800 font-bold'}>
                         {isBlitzMinTimeReached ? (
-                          '✓ Tempo mínimo de 10 minutos após início da conferência atingido.'
+                          '✓ Tempo mínimo de 10 minutos de conferência ativa atingido.'
                         ) : (
                           <span>
                             ⏳ Liberação para análise em:{' '}
@@ -6756,24 +7123,81 @@ export default function ConferenteView({
 
           <div className="space-y-4">
             <p className="text-[11px] text-slate-300 leading-relaxed">
-              Digite a quantidade de garrafeiras de 600ml para obter a multiplicação automática por 24 garras.
+              Digite a quantidade de garrafeiras para multiplicar automaticamente em garrafas (600ml x24, 1L x12, 300ml x23).
             </p>
 
-            {/* Garrafeira 600ml */}
-            <div className="space-y-1.5">
-              <label className="text-[10px] font-bold text-slate-400 uppercase block font-sans">Garrafeira 600ML</label>
+            {/* Garrafeira 600ml Âmbar */}
+            <div className="space-y-1">
+              <label className="text-[10px] font-bold text-slate-400 uppercase block font-sans">Garrafeira 600ML Âmbar (x24)</label>
+              <div className="flex items-center space-x-2">
+                <input
+                  type="number"
+                  min="0"
+                  placeholder="Qtd Caixas"
+                  value={calc600Ambar}
+                  onChange={(e) => setCalc600Ambar(e.target.value === '' ? '' : Number(e.target.value))}
+                  className="bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white focus:outline-none focus:ring-1 focus:ring-amber-500 w-full font-mono font-bold"
+                />
+                <span className="text-xs text-slate-400 font-bold shrink-0">➔</span>
+                <div className="bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-amber-400 font-mono font-extrabold w-28 text-center shrink-0">
+                  {calc600Ambar !== '' ? calc600Ambar * 24 : 0} <span className="text-[9px] text-slate-400 uppercase font-sans font-bold">garras</span>
+                </div>
+              </div>
+            </div>
+
+            {/* Garrafeira 600ml Verde */}
+            <div className="space-y-1">
+              <label className="text-[10px] font-bold text-slate-400 uppercase block font-sans">Garrafeira 600ML Verde (x24)</label>
+              <div className="flex items-center space-x-2">
+                <input
+                  type="number"
+                  min="0"
+                  placeholder="Qtd Caixas"
+                  value={calc600Verde}
+                  onChange={(e) => setCalc600Verde(e.target.value === '' ? '' : Number(e.target.value))}
+                  className="bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white focus:outline-none focus:ring-1 focus:ring-emerald-500 w-full font-mono font-bold"
+                />
+                <span className="text-xs text-slate-400 font-bold shrink-0">➔</span>
+                <div className="bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-emerald-400 font-mono font-extrabold w-28 text-center shrink-0">
+                  {calc600Verde !== '' ? calc600Verde * 24 : 0} <span className="text-[9px] text-slate-400 uppercase font-sans font-bold">garras</span>
+                </div>
+              </div>
+            </div>
+
+            {/* Garrafeira 1L */}
+            <div className="space-y-1">
+              <label className="text-[10px] font-bold text-slate-400 uppercase block font-sans">Garrafeira 1 Litro (x12)</label>
               <div className="flex items-center space-x-2">
                 <input
                   type="number"
                   min="0"
                   placeholder="Qtd Garrafeiras"
-                  value={calc600}
-                  onChange={(e) => setCalc600(e.target.value === '' ? '' : Number(e.target.value))}
+                  value={calc1L}
+                  onChange={(e) => setCalc1L(e.target.value === '' ? '' : Number(e.target.value))}
                   className="bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white focus:outline-none focus:ring-1 focus:ring-amber-500 w-full font-mono font-bold"
                 />
                 <span className="text-xs text-slate-400 font-bold shrink-0">➔</span>
                 <div className="bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-amber-400 font-mono font-extrabold w-28 text-center shrink-0">
-                  {calc600 !== '' ? calc600 * 24 : 0} <span className="text-[9px] text-slate-400 uppercase font-sans font-bold">garras</span>
+                  {calc1L !== '' ? calc1L * 12 : 0} <span className="text-[9px] text-slate-400 uppercase font-sans font-bold">garras</span>
+                </div>
+              </div>
+            </div>
+
+            {/* Garrafeira 300ml */}
+            <div className="space-y-1">
+              <label className="text-[10px] font-bold text-slate-400 uppercase block font-sans">Garrafeira 300ML (x23)</label>
+              <div className="flex items-center space-x-2">
+                <input
+                  type="number"
+                  min="0"
+                  placeholder="Qtd Garrafeiras"
+                  value={calc300}
+                  onChange={(e) => setCalc300(e.target.value === '' ? '' : Number(e.target.value))}
+                  className="bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white focus:outline-none focus:ring-1 focus:ring-amber-500 w-full font-mono font-bold"
+                />
+                <span className="text-xs text-slate-400 font-bold shrink-0">➔</span>
+                <div className="bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-amber-400 font-mono font-extrabold w-28 text-center shrink-0">
+                  {calc300 !== '' ? calc300 * 23 : 0} <span className="text-[9px] text-slate-400 uppercase font-sans font-bold">garras</span>
                 </div>
               </div>
             </div>
@@ -6783,7 +7207,10 @@ export default function ConferenteView({
               <button
                 type="button"
                 onClick={() => {
-                  setCalc600('');
+                  setCalc600Ambar('');
+                  setCalc600Verde('');
+                  setCalc1L('');
+                  setCalc300('');
                 }}
                 className="w-1/2 bg-slate-800 hover:bg-slate-750 text-slate-300 py-1.5 rounded-lg text-[10px] font-bold uppercase transition"
               >
@@ -6802,6 +7229,101 @@ export default function ConferenteView({
                   Abra uma rota para aplicar
                 </div>
               )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: VEREDITO DAS 3 METAS NO ÚLTIMO VEÍCULO NÃO-PERNOITE DO DIA */}
+      {ligaLastVehicleModal && (
+        <div
+          id="liga_last_non_pernoite_modal"
+          className="fixed inset-0 z-[99999] bg-slate-950/80 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4 animate-fade-in"
+        >
+          <div className="bg-white rounded-2xl max-w-lg w-full shadow-2xl border border-slate-200 overflow-hidden">
+            <div className={`p-5 text-white ${ligaLastVehicleModal.allGoalsMet ? 'bg-gradient-to-r from-emerald-600 to-teal-700' : 'bg-gradient-to-r from-slate-900 via-amber-900 to-slate-900'}`}>
+              <div className="flex items-center justify-between">
+                <div className="flex items-center space-x-2.5">
+                  <div className="w-10 h-10 rounded-full bg-white/20 flex items-center justify-center">
+                    <Trophy className="h-5 w-5 text-amber-300" />
+                  </div>
+                  <div>
+                    <span className="text-[10px] font-black uppercase tracking-widest opacity-90 block">
+                      Último Veículo Não Pernoite Finalizado
+                    </span>
+                    <h3 className="text-base sm:text-lg font-black leading-tight">
+                      {ligaLastVehicleModal.allGoalsMet
+                        ? 'Parabéns! Você atingiu as 3 metas hoje!'
+                        : `Resultado da Liga: ${ligaLastVehicleModal.goalsMetCount} de 3 metas atingidas`}
+                    </h3>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setLigaLastVehicleModal(null)}
+                  className="text-white/80 hover:text-white p-1"
+                >
+                  <X className="h-5 w-5" />
+                </button>
+              </div>
+              {ligaLastVehicleModal.lastVehicle && (
+                <div className="mt-2 text-xs text-white/90 font-semibold">
+                  Veículo: {ligaLastVehicleModal.lastVehicle.routeMap} • Placa {ligaLastVehicleModal.lastVehicle.plate}
+                </div>
+              )}
+            </div>
+
+            <div className="p-5 space-y-3">
+              <p className="text-xs text-slate-600">
+                Conferência do último veículo não marcado como pernoite concluída e enviada para conciliação fiscal. Confira o desempenho nas 3 metas da Liga DPO:
+              </p>
+
+              <div className="space-y-2">
+                {ligaLastVehicleModal.goals.map(g => (
+                  <div
+                    key={g.key}
+                    className={`p-3 rounded-xl border flex items-center justify-between gap-3 ${
+                      g.passed ? 'bg-emerald-50 border-emerald-200' : 'bg-red-50 border-red-200'
+                    }`}
+                  >
+                    <div>
+                      <div className="text-xs font-black text-slate-900">{g.label}</div>
+                      <div className="text-[11px] text-slate-600">
+                        {g.valueText} • <span className="font-semibold">{g.targetLabel}</span>
+                      </div>
+                    </div>
+                    <div className="text-right shrink-0">
+                      <span className={`inline-block text-[10px] font-black uppercase px-2.5 py-1 rounded-full ${
+                        g.passed ? 'bg-emerald-600 text-white' : 'bg-red-600 text-white'
+                      }`}>
+                        {g.passed ? `Atingiu (+${g.points} pts)` : 'Não Atingiu (0 pts)'}
+                      </span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              <div className="pt-2 flex items-center justify-end gap-2 border-t border-slate-100">
+                {onNavigateTab && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLigaLastVehicleModal(null);
+                      onNavigateTab('liga');
+                    }}
+                    className="px-4 py-2 bg-amber-500 hover:bg-amber-600 text-slate-950 text-xs font-black rounded-xl transition cursor-pointer"
+                  >
+                    Abrir Guia da Liga
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setLigaLastVehicleModal(null)}
+                  className="px-5 py-2 bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold rounded-xl transition cursor-pointer"
+                >
+                  Entendido
+                </button>
+              </div>
             </div>
           </div>
         </div>

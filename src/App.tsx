@@ -2,7 +2,8 @@ import React, { useState, useEffect, useRef } from 'react';
 import { User, Driver, Vehicle, Product, ActiveAsset, AuditSession, ReturnForecast, FiscalAlert, ImportedRoute, Vale, Empilhador, CarregamentoProcess, ControleSobraItem, FiveSEntry, SafetyReport, BlitzRefugoEntry, ZeroBreakDeclaration, normalizeMapCode } from './types';
 import { DEFAULT_PRODUCTS, DEFAULT_USERS, DEFAULT_EMPILHADORES, DEFAULT_CARREGAMENTOS, deduplicateUsersComprehensive } from './data';
 import { ImageDB } from './imageDb';
-import { isClientFirebaseActive, fetchDirectlyFromFirestore, saveDirectlyToFirestore, deleteDocFromFirestore, subscribeToFirestore, getClientAuthError, getIsFirestoreQuotaExceeded, setFirestoreQuotaExceeded, getActiveFirebaseConfig, switchActiveFirebaseConfig, forceReconnect } from './clientFirebase';
+import { isClientFirebaseActive, fetchDirectlyFromFirestore, saveDirectlyToFirestore, deleteDocFromFirestore, subscribeToFirestore, getClientAuthError, getIsFirestoreQuotaExceeded, setFirestoreQuotaExceeded, getActiveFirebaseConfig, switchActiveFirebaseConfig, forceReconnect, getLastSuccessfulSyncTime } from './clientFirebase';
+import { fetchAndMergeClientRecoverySources, mergeHistoricalDbDatasets, mergeIncrementalDbUpdate } from './utils/retroactiveRecovery';
 import Header from './components/Header';
 import ConferenteView from './components/ConferenteView';
 import FiscalView from './components/FiscalView';
@@ -187,14 +188,20 @@ export default function App() {
   useEffect(() => {
     const handleQuotaExceeded = () => setIsQuotaExceeded(true);
     const handleQuotaRestored = () => setIsQuotaExceeded(false);
-    const handlePermissionDenied = () => setClientPermissionDenied(true);
-    // ANTES: não existia handler para este evento, então uma vez que
-    // clientPermissionDenied virava true, nada no React o revertia - o
-    // useEffect que assina o Firestore (abaixo) ficava travado sem
-    // reinscrever para sempre, mesmo depois do clientFirebase.ts se
-    // recuperar sozinho internamente. Agora, quando o módulo detecta que a
-    // permissão voltou, o estado do React acompanha e o efeito de
-    // inscrição roda de novo.
+    const handlePermissionDenied = () => {
+      setClientPermissionDenied(true);
+      if (localStorage.getItem('logiroute_explicit_reset') !== 'true') {
+        fetchAndMergeClientRecoverySources({
+          audits: auditsRef.current,
+          importedRoutes: importedRoutesRef.current,
+          drivers: driversRef.current
+        })
+          .then(({ db }) => {
+            applyDirectDbRef.current(db);
+          })
+          .catch(() => {});
+      }
+    };
     const handlePermissionRestored = () => setClientPermissionDenied(false);
 
     window.addEventListener('firestore_quota_exceeded', handleQuotaExceeded);
@@ -310,9 +317,10 @@ export default function App() {
       console.warn("Error clearing photos during platform reset:", e);
     }
 
-    // Clear cached app state from localStorage
+    // Clear cached app state from localStorage & mark explicit reset
     try {
       localStorage.removeItem('logiroute_cached_app_db');
+      localStorage.setItem('logiroute_explicit_reset', 'true');
     } catch (e) {}
 
     // Cancel pending throttled writes
@@ -329,7 +337,8 @@ export default function App() {
       returnForecasts: [],
       fiscalAlerts: [],
       vales: [],
-      controleSobras: []
+      controleSobras: [],
+      _explicitlyReset: true
     };
 
     if (isClientFirebaseActive()) {
@@ -365,7 +374,77 @@ export default function App() {
     pushDatabaseToServer({ customManual: html });
   };
 
-  // Push changes to server database with batching/throttling to prevent concurrency race conditions
+  const PENDING_SYNC_STORAGE_KEY = 'logiroute_pending_sync_payload';
+
+  const readPendingSyncQueue = (): Record<string, any> => {
+    try {
+      const raw = localStorage.getItem(PENDING_SYNC_STORAGE_KEY);
+      if (!raw) return {};
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch {
+      return {};
+    }
+  };
+
+  const writePendingSyncQueue = (updates: Record<string, any>) => {
+    try {
+      const existing = readPendingSyncQueue();
+      const merged = mergeIncrementalDbUpdate(existing, updates);
+      localStorage.setItem(PENDING_SYNC_STORAGE_KEY, JSON.stringify(merged));
+    } catch (e) {
+      // ignore localStorage quota issues
+    }
+  };
+
+  const clearKeysFromPendingSyncQueue = (flushedKeys: string[]) => {
+    try {
+      const existing = readPendingSyncQueue();
+      let changed = false;
+      flushedKeys.forEach((k) => {
+        if (k in existing) {
+          delete existing[k];
+          changed = true;
+        }
+      });
+      if (changed) {
+        if (Object.keys(existing).length === 0) {
+          localStorage.removeItem(PENDING_SYNC_STORAGE_KEY);
+        } else {
+          localStorage.setItem(PENDING_SYNC_STORAGE_KEY, JSON.stringify(existing));
+        }
+      }
+    } catch (e) {}
+  };
+
+  const postPayloadToServer = async (pld: any): Promise<boolean> => {
+    const attempts = 3;
+    let delay = 300;
+    for (let i = 0; i < attempts; i++) {
+      try {
+        const res = await fetch('/api/db', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            db: pld,
+            user: currentUser ? { id: currentUser.id, name: currentUser.name, role: currentUser.role } : null
+          })
+        });
+        if (res.ok) {
+          return true;
+        }
+      } catch (err) {
+        console.warn(`Tentativa ${i + 1} de salvar banco de dados falhou:`, err);
+      }
+      if (i < attempts - 1) {
+        await new Promise((resolve) => setTimeout(resolve, delay));
+        delay *= 2;
+      }
+    }
+    return false;
+  };
+
+  // Push changes to server & Firestore with persistent offline queue + dual-write resilience
   const pushDatabaseToServer = (updates: {
     users?: User[];
     drivers?: Driver[];
@@ -382,103 +461,69 @@ export default function App() {
     carregamentoProcesses?: CarregamentoProcess[];
     customManual?: string;
     controleSobras?: ControleSobraItem[];
+    fiveSEntries?: FiveSEntry[];
+    safetyReports?: SafetyReport[];
+    blitzEntries?: BlitzRefugoEntry[];
+    zeroBreakDeclarations?: ZeroBreakDeclaration[];
   }) => {
     const writeNow = Date.now();
     lastWriteTime.current = writeNow;
+    if ((updates.audits && updates.audits.length > 0) || (updates.importedRoutes && updates.importedRoutes.length > 0)) {
+      try { localStorage.removeItem('logiroute_explicit_reset'); } catch (e) {}
+    }
     Object.keys(updates).forEach((k) => {
       if ((updates as any)[k] !== undefined) {
         lastWriteByKeyRef.current[k] = writeNow;
       }
     });
-    
-    // Accumulate the updates atomically
+
+    // Accumulate atomically + safeguard immediately in localStorage queue
     pendingUpdatesRef.current = {
       ...pendingUpdatesRef.current,
       ...updates
     };
+    writePendingSyncQueue(updates as Record<string, any>);
 
-    // Clear previous timeout to debounce the server call
     if (pushTimeoutRef.current) {
       clearTimeout(pushTimeoutRef.current);
     }
 
-    // Schedule single POST request after a short quiet period (300ms) to ensure fast persistence while bundling rapid keypresses
     pushTimeoutRef.current = setTimeout(async () => {
       const payload = { ...pendingUpdatesRef.current };
-      pendingUpdatesRef.current = {}; // Clear accumulator
+      pendingUpdatesRef.current = {};
       pushTimeoutRef.current = null;
 
-      // Extract only keys that have non-empty or updated content
       const payloadKeys = Object.keys(payload);
-      if (payloadKeys.length > 0) {
-        let success = false;
-        
-        const saveToServer = async (pld: any) => {
-          let attempts = 3;
-          let delay = 300;
-          let srvSuccess = false;
-          
-          for (let i = 0; i < attempts; i++) {
-            try {
-              const res = await fetch('/api/db', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ 
-                  db: pld,
-                  user: currentUser ? { id: currentUser.id, name: currentUser.name, role: currentUser.role } : null
-                }),
-              });
-              if (res.ok) {
-                srvSuccess = true;
-                break;
-              }
-            } catch (err) {
-              console.warn(`Tentativa ${i + 1} de salvar banco de dados falhou:`, err);
-            }
-            if (i < attempts - 1) {
-              await new Promise(resolve => setTimeout(resolve, delay));
-              delay *= 2;
-            }
-          }
-          return srvSuccess;
-        };
+      if (payloadKeys.length === 0) return;
 
-        if (isClientFirebaseActive()) {
-          let fsSuccess = false;
-          try {
-            fsSuccess = await saveDirectlyToFirestore(payload);
-          } catch (err) {
+      let fsSuccess = false;
+      let srvSuccess = false;
+
+      if (isClientFirebaseActive()) {
+        const [fsRes, srvRes] = await Promise.all([
+          saveDirectlyToFirestore(payload).catch((err) => {
             console.warn('[ClientFirebase] Erro ao sincronizar diretamente com o Firestore:', err);
-          }
+            return false;
+          }),
+          postPayloadToServer(payload).catch(() => false)
+        ]);
+        fsSuccess = fsRes;
+        srvSuccess = srvRes;
+      } else {
+        srvSuccess = await postPayloadToServer(payload).catch(() => false);
+      }
 
-          if (fsSuccess) {
-            success = true;
-          } else {
-            let srvSuccess = false;
-            try {
-              srvSuccess = await saveToServer(payload);
-            } catch (err) {
-              // Expected fallback on static hosts like GitHub Pages
-            }
-            success = srvSuccess;
-          }
-        } else {
-          success = await saveToServer(payload);
-        }
-
-        if (!success) {
-          console.error('Failed to push batched database updates to server after all attempts.');
-          // Return payload to the pendingUpdatesRef so they are retried or merged in the next write
-          pendingUpdatesRef.current = {
-            ...payload,
-            ...pendingUpdatesRef.current
-          };
-          
-          // Throttle the intrusive sync warning to maximum once per 60 seconds to avoid spamming the user during flaky network
-          if (Date.now() - lastSyncAlertTime.current > 60000) {
-            lastSyncAlertTime.current = Date.now();
-            console.warn("[AppSync] Falha ao sincronizar alterações com o servidor. Re-agendando no background...");
-          }
+      if (fsSuccess || srvSuccess) {
+        clearKeysFromPendingSyncQueue(payloadKeys);
+      } else {
+        console.error('Failed to push batched database updates to server/Firestore; keeping in local queue for retry.');
+        pendingUpdatesRef.current = {
+          ...payload,
+          ...pendingUpdatesRef.current
+        };
+        if (Date.now() - lastSyncAlertTime.current > 60000) {
+          lastSyncAlertTime.current = Date.now();
+          console.warn('[AppSync] Falha ao sincronizar alterações com o servidor. Fila local preservada.');
         }
       }
     }, 300);
@@ -673,20 +718,11 @@ export default function App() {
     const cleanedIncoming = cleanAudits(incomingList);
     if (!currentList || currentList.length === 0) return cleanedIncoming;
 
-    const currentById = new Map<string, AuditSession>();
-    currentList.forEach(a => {
-      if (a && a.id) currentById.set(a.id, a);
-    });
-
-    return cleanedIncoming.map(inc => {
-      const existing = currentById.get(inc.id);
-      if (existing && isAuditFinalized(existing) && !isAuditFinalized(inc)) {
-        if (!canRegressFinalizedAudit(existing, inc)) {
-          return existing;
-        }
-      }
-      return inc;
-    });
+    const merged = mergeIncrementalDbUpdate(
+      { audits: currentList },
+      { audits: cleanedIncoming }
+    );
+    return cleanAudits(merged.audits || []);
   };
 
   const cleanImportedRoutes = (list: ImportedRoute[], currentAudits?: AuditSession[]): ImportedRoute[] => {
@@ -883,10 +919,24 @@ export default function App() {
       setCurrentUser(prevUser => {
         const savedUserId = localStorage.getItem('logiroute_authenticated_user_id');
         const targetId = prevUser?.id || savedUserId;
-        if (targetId) {
-          const matched = activeUsers.find((u: User) => u.id === targetId || (u.username && u.username.toLowerCase() === targetId.toLowerCase()));
+        const targetUsername = prevUser?.username?.trim().toLowerCase() || '';
+        const targetNameUpper = prevUser?.name?.trim().toUpperCase() || '';
+        if (targetId || targetUsername || targetNameUpper) {
+          const matched = activeUsers.find((u: User) => {
+            const uIdL = (u.id || '').trim().toLowerCase();
+            const uUserL = (u.username || '').trim().toLowerCase();
+            const uNameU = (u.name || '').trim().toUpperCase();
+            return (
+              (targetId && (u.id === targetId || uIdL === targetId.toLowerCase() || uUserL === targetId.toLowerCase())) ||
+              (targetUsername && (uUserL === targetUsername || uIdL === targetUsername)) ||
+              (targetNameUpper && uNameU === targetNameUpper)
+            );
+          });
           if (matched) {
-            try { localStorage.setItem('logiroute_authenticated_user', JSON.stringify(matched)); } catch (e) {}
+            try {
+              localStorage.setItem('logiroute_authenticated_user_id', matched.id);
+              localStorage.setItem('logiroute_authenticated_user', JSON.stringify(matched));
+            } catch (e) {}
             return matched;
           }
           if (prevUser) return prevUser;
@@ -995,7 +1045,7 @@ export default function App() {
   };
   applyDirectDbRef.current = applyDirectDb;
 
-  // Immediate flush of pending database updates on page reload / unload
+  // Immediate flush of pending database updates on page reload / unload + reconnect queue replay
   useEffect(() => {
     const handleBeforeUnload = () => {
       if (pushTimeoutRef.current) {
@@ -1005,28 +1055,80 @@ export default function App() {
       const payload = { ...pendingUpdatesRef.current };
       if (Object.keys(payload).length > 0) {
         pendingUpdatesRef.current = {};
+        writePendingSyncQueue(payload);
+        try {
+          fetch('/api/db', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ db: payload }),
+            keepalive: true
+          }).catch(() => {});
+        } catch (e) {
+          // ignore unload fetch error
+        }
         if (isClientFirebaseActive()) {
-          saveDirectlyToFirestore(payload);
-        } else {
-          try {
-            fetch('/api/db', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ db: payload }),
-              keepalive: true
-            }).catch(() => {});
-          } catch (e) {
-            // ignore unload fetch error
-          }
+          saveDirectlyToFirestore(payload).catch(() => {});
         }
       }
     };
 
+    const handleOnlineReplay = () => {
+      const queued = readPendingSyncQueue();
+      const qKeys = Object.keys(queued);
+      if (qKeys.length > 0) {
+        pushDatabaseToServer(queued);
+      }
+    };
+
     window.addEventListener('beforeunload', handleBeforeUnload);
+    window.addEventListener('online', handleOnlineReplay);
     return () => {
       window.removeEventListener('beforeunload', handleBeforeUnload);
+      window.removeEventListener('online', handleOnlineReplay);
     };
   }, []);
+
+  // Reusable force sync handler (used at startup and manually via Liga/Sync actions)
+  const handleForceSyncServer = async () => {
+    try {
+      if (localStorage.getItem('logiroute_explicit_reset') === 'true') {
+        return;
+      }
+      const res = await fetch('/api/db', { cache: 'no-store' });
+      let serverDb: any = null;
+      if (res.ok) {
+        const contentType = res.headers.get("content-type");
+        if (contentType && contentType.includes("application/json")) {
+          const data = await res.json();
+          if (data.success && data.db && data.db._explicitlyReset !== true) {
+            serverDb = data.db;
+          }
+        }
+      }
+
+      const pendingQueued = readPendingSyncQueue();
+      const hasQueued = Object.keys(pendingQueued).length > 0;
+
+      if (serverDb && Array.isArray(serverDb.audits) && serverDb.audits.length >= 10) {
+        const consolidated = hasQueued ? mergeIncrementalDbUpdate(serverDb, pendingQueued) : serverDb;
+        applyDirectDb(consolidated);
+        if (hasQueued) {
+          pushDatabaseToServer(pendingQueued);
+        }
+      } else {
+        const { db: recoveredDb } = await fetchAndMergeClientRecoverySources(serverDb || {});
+        const consolidated = hasQueued ? mergeIncrementalDbUpdate(recoveredDb || {}, pendingQueued) : recoveredDb;
+        if (consolidated && (consolidated.audits?.length > 0 || consolidated.importedRoutes?.length > 0 || consolidated.users?.length > 0)) {
+          applyDirectDb(consolidated);
+          if (hasQueued) {
+            pushDatabaseToServer(pendingQueued);
+          }
+        }
+      }
+    } catch (err) {
+      console.warn('Error fetching server database:', err);
+    }
+  };
 
   // Establish direct Firestore / server synchronization on mount
   useEffect(() => {
@@ -1049,34 +1151,8 @@ export default function App() {
       setCurrentUser(defaultUser);
     }
 
-    // 2. Fetch latest online database from server on startup (only if Firebase is not active)
-    const fetchLatestServerData = async () => {
-      // If Firestore client is active, Cloud Firestore is the authoritative source of truth.
-      // Do not fetch /api/db which might contain stale server cache.
-      if (isClientFirebaseActive()) {
-        return;
-      }
-      try {
-        const res = await fetch('/api/db');
-        if (res.ok) {
-          const contentType = res.headers.get("content-type");
-          if (!contentType || !contentType.includes("application/json")) {
-            console.warn("Expected JSON response from server, but received:", contentType);
-            return;
-          }
-          const data = await res.json();
-          if (data.success && data.db) {
-            applyDirectDb(data.db);
-          } else {
-            console.log("Banco de dados do servidor está em branco ou indisponível. Ignorando auto-sobreposição para segurança.");
-          }
-        }
-      } catch (err) {
-        console.warn('Error fetching server database:', err);
-      }
-    };
-
-    fetchLatestServerData();
+    // 2. Fetch consolidated server + historical baseline + replay any queued offline saves immediately on startup
+    handleForceSyncServer();
   }, []);
 
   const userRoleForSync = currentUser?.role || '';
@@ -1138,13 +1214,39 @@ export default function App() {
           let hasImmediate = false;
           let hasDeferred = false;
 
-          Object.keys(db).forEach((key) => {
+          const safeDb: Record<string, any> = { ...db };
+          // Protect pre-loaded retroactive/historical baseline if Firestore collection is still sparse/unmigrated
+          if (
+            localStorage.getItem('logiroute_explicit_reset') !== 'true' &&
+            Array.isArray(safeDb.audits) &&
+            safeDb.audits.length === 0 &&
+            auditsRef.current.length > 0
+          ) {
+            delete safeDb.audits;
+          } else if (
+            localStorage.getItem('logiroute_explicit_reset') !== 'true' &&
+            Array.isArray(safeDb.audits) &&
+            auditsRef.current.length > safeDb.audits.length
+          ) {
+            const { db: merged } = mergeHistoricalDbDatasets(safeDb, { audits: auditsRef.current });
+            safeDb.audits = merged.audits;
+          }
+          if (
+            localStorage.getItem('logiroute_explicit_reset') !== 'true' &&
+            Array.isArray(safeDb.importedRoutes) &&
+            importedRoutesRef.current.length > safeDb.importedRoutes.length
+          ) {
+            const { db: merged } = mergeHistoricalDbDatasets(safeDb, { importedRoutes: importedRoutesRef.current });
+            safeDb.importedRoutes = merged.importedRoutes;
+          }
+
+          Object.keys(safeDb).forEach((key) => {
             const lastKeyWrite = lastWriteByKeyRef.current[key] || 0;
             if (now - lastKeyWrite < 1200) {
-              pendingSnapshotDb[key] = db[key];
+              pendingSnapshotDb[key] = safeDb[key];
               hasDeferred = true;
             } else {
-              immediateBatchDb[key] = db[key];
+              immediateBatchDb[key] = safeDb[key];
               delete pendingSnapshotDb[key];
               hasImmediate = true;
             }
@@ -1244,9 +1346,14 @@ export default function App() {
                 ImageDB.syncPhotos(db.photos).catch(e => console.error("Error syncing photos from SSE:", e));
               }
 
-              // When Client Firebase is active, all primary collections are synchronized
-              // directly and authoritatively via Firestore onSnapshot listeners.
-              if (isClientFirebaseActive()) {
+              // When Client Firebase is actively syncing cleanly, let Firestore be the primary stream;
+              // otherwise allow Express SSE updates to synchronize multi-device state in real time.
+              const fsFresh =
+                isClientFirebaseActive() &&
+                !clientPermissionDenied &&
+                getLastSuccessfulSyncTime() > 0 &&
+                Date.now() - getLastSuccessfulSyncTime() < 20000;
+              if (fsFresh) {
                 return;
               }
 
@@ -1762,33 +1869,30 @@ export default function App() {
       {/* Database Schedule Countdown Warning Banner */}
       <DatabaseScheduleBanner currentUser={currentUser} />
 
-      {/* Permission Denied Warning Banner - ANTES não existia nenhum aviso
-          para este estado; o app parava de sincronizar em tempo real
-          silenciosamente e o usuário não tinha como saber. Agora o app
-          tenta se reconectar sozinho em segundo plano (com backoff), e
-          este banner só avisa que isso está em andamento. */}
-      {clientPermissionDenied && (
-        <div className="bg-red-500/10 border-b border-red-500/20 text-red-800 dark:text-red-200 py-3.5 px-4" id="firestore_permission_warning_banner">
+      {/* Permission Denied Operational Fallback Banner */}
+      {clientPermissionDenied && (currentUser?.role === 'gestor' || currentUser?.role === 'auxiliar_logistica') && (
+        <div className="bg-amber-500/10 border-b border-amber-500/30 text-amber-900 dark:text-amber-200 py-3 px-4" id="firestore_permission_warning_banner">
           <div className="w-full px-2 sm:px-6 lg:px-8 flex flex-col md:flex-row items-start md:items-center justify-between gap-3">
             <div className="flex items-start gap-2.5">
-              <AlertCircle className="h-5 w-5 text-red-500 shrink-0 mt-0.5" />
+              <AlertCircle className="h-5 w-5 text-amber-600 shrink-0 mt-0.5" />
               <div>
-                <span className="font-semibold block text-sm">Sincronização em tempo real interrompida</span>
-                <span className="text-xs text-slate-600 dark:text-slate-300">
-                  Perdemos a conexão em tempo real com o banco de dados. O app está tentando se reconectar automaticamente. Se isso persistir por mais de um minuto, recarregue a página.
+                <span className="font-bold block text-sm">
+                  Modo Servidor Local + Histórico Recuperado Ativo ({audits.length} auditorias • {importedRoutes.length} rotas)
+                </span>
+                <span className="text-xs text-slate-700 dark:text-slate-300">
+                  O Firestore da nuvem (<code>retorno-de-rota-pau-brasil</code> / <code>default</code>) retornou permissão bloqueada. Todos os registros anteriores e retroativos foram recuperados e carregados do servidor local enquanto as regras do Firebase Console não forem liberadas.
                 </span>
               </div>
             </div>
             <div className="flex items-center gap-2 shrink-0 self-end md:self-center">
               <button
                 onClick={() => {
-                  console.log("[App] Recarregando para forçar reconexão com o Firebase...");
                   window.location.reload();
                 }}
-                className="bg-white/10 hover:bg-white/20 dark:bg-white/5 dark:hover:bg-white/10 text-red-900 dark:text-red-100 text-xs font-semibold py-1.5 px-3 rounded-md border border-red-500/20 transition-all flex items-center gap-1 cursor-pointer"
+                className="bg-white/80 hover:bg-white text-amber-900 text-xs font-semibold py-1.5 px-3 rounded-md border border-amber-500/30 transition-all flex items-center gap-1 cursor-pointer"
               >
                 <RefreshCw className="h-3.5 w-3.5" />
-                Recarregar Agora
+                Reconectar Nuvem
               </button>
             </div>
           </div>
@@ -1856,6 +1960,7 @@ export default function App() {
             onSaveCarregamentos={handleSaveCarregamentos}
             empilhadores={empilhadores}
             onSaveEmpilhadores={handleSaveEmpilhadores}
+            blitzEntries={blitzEntries}
             onNavigateTab={(tab: string) => setActiveTab(tab)}
           />
         )}
@@ -2050,6 +2155,7 @@ export default function App() {
               blitzEntries={blitzEntries}
               zeroBreakDeclarations={zeroBreakDeclarations}
               onSaveLigaData={handleSaveLigaData}
+              onForceSync={handleForceSyncServer}
               onNavigateTab={(tab: string) => setActiveTab(tab)}
             />
           </div>
@@ -2099,6 +2205,7 @@ export default function App() {
               onSaveCarregamentos={handleSaveCarregamentos}
               empilhadores={empilhadores}
               onSaveEmpilhadores={handleSaveEmpilhadores}
+              blitzEntries={blitzEntries}
               onNavigateTab={(tab: string) => setActiveTab(tab)}
             />
           ) : currentUser.role === 'empilhador' ? (

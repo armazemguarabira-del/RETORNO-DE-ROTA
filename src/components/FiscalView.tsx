@@ -10,6 +10,7 @@ import { DEFAULT_USERS } from '../data';
 import { getSkuClosedPrice } from '../utils/prices';
 import { parseAndProcessFile, ProcessImportResult } from '../utils/excelImportHelper';
 import * as XLSX from 'xlsx';
+import { ensureNormalizedSessionAssets } from '../utils/ligaAnalytics';
 
 function AuditPhotoViewer({ auditId }: { auditId: string }) {
   const [photos, setPhotos] = React.useState<PhotoRecord[]>([]);
@@ -1343,7 +1344,8 @@ export default function FiscalView({
 
   // Bottle Calculator states
   const [isCalculatorOpen, setIsCalculatorOpen] = useState(false);
-  const [calc600, setCalc600] = useState<number | ''>('');
+  const [calc600Ambar, setCalc600Ambar] = useState<number | ''>('');
+  const [calc600Verde, setCalc600Verde] = useState<number | ''>('');
   const [calc1L, setCalc1L] = useState<number | ''>('');
   const [calc300, setCalc300] = useState<number | ''>('');
 
@@ -3961,6 +3963,13 @@ export default function FiscalView({
           const localItem = (activeSession.items || []).find(i => i.productCode === item.productCode);
           return {
             ...item,
+            ...(localItem?.fiscalEditedPhysical ? {
+              physicalQty: localItem.physicalQty,
+              rePhysicalQty: localItem.rePhysicalQty,
+              conferentePhysicalQty: localItem.conferentePhysicalQty,
+              conferenteRePhysicalQty: localItem.conferenteRePhysicalQty,
+              fiscalEditedPhysical: true
+            } : {}),
             fiscalQty: localItem && localItem.fiscalQty !== undefined ? localItem.fiscalQty : item.fiscalQty,
             comodatoQty: localItem && localItem.comodatoQty !== undefined ? localItem.comodatoQty : item.comodatoQty,
             recolhaQty: localItem && localItem.recolhaQty !== undefined ? localItem.recolhaQty : item.recolhaQty
@@ -3973,10 +3982,20 @@ export default function FiscalView({
           }
         });
 
-        const mergedAssets = (currentInAudits.assets || []).map(asset => {
-          const localAsset = (activeSession.assets || []).find(a => a.assetId === asset.assetId);
+        const mergedAssetsRaw = ensureNormalizedSessionAssets(currentInAudits.assets, activeAssets).map(asset => {
+          const normCode = getAssetCode(asset.assetId, asset.assetName);
+          const localAsset = (activeSession.assets || []).find(a =>
+            a.assetId === asset.assetId || getAssetCode(a.assetId, a.assetName) === normCode
+          );
           return {
             ...asset,
+            ...(localAsset?.fiscalEditedPhysical ? {
+              physicalQty: localAsset.physicalQty,
+              rePhysicalQty: localAsset.rePhysicalQty,
+              conferentePhysicalQty: localAsset.conferentePhysicalQty,
+              conferenteRePhysicalQty: localAsset.conferenteRePhysicalQty,
+              fiscalEditedPhysical: true
+            } : {}),
             fiscalQty: localAsset && localAsset.fiscalQty !== undefined ? localAsset.fiscalQty : asset.fiscalQty,
             comodatoQty: localAsset && localAsset.comodatoQty !== undefined ? localAsset.comodatoQty : asset.comodatoQty,
             recolhaQty: localAsset && localAsset.recolhaQty !== undefined ? localAsset.recolhaQty : asset.recolhaQty
@@ -3986,7 +4005,7 @@ export default function FiscalView({
         const mergedSession: AuditSession = {
           ...currentInAudits,
           items: mergedItems,
-          assets: mergedAssets
+          assets: mergedAssetsRaw
         };
 
         if (JSON.stringify(mergedSession) !== JSON.stringify(activeSession)) {
@@ -6818,6 +6837,29 @@ export default function FiscalView({
     setActiveSession({ ...activeSession, items: updatedItems });
   };
 
+  const handleUpdateItemPhysicalQtyByFiscal = (productCode: string, val: number) => {
+    if (!activeSession) return;
+    const sanitized = Math.max(0, Number.isFinite(val) ? Math.floor(val) : 0);
+    const updatedItems = activeSession.items.map(item => {
+      if (item.productCode !== productCode) return item;
+      const origPhysical = item.conferentePhysicalQty !== undefined
+        ? item.conferentePhysicalQty
+        : (Number(item.physicalQty) || 0);
+      const origRePhysical = item.fiscalEditedPhysical
+        ? item.conferenteRePhysicalQty
+        : item.rePhysicalQty;
+      return {
+        ...item,
+        conferentePhysicalQty: origPhysical,
+        conferenteRePhysicalQty: origRePhysical,
+        fiscalEditedPhysical: true,
+        physicalQty: item.rePhysicalQty !== undefined ? item.physicalQty : sanitized,
+        rePhysicalQty: item.rePhysicalQty !== undefined ? sanitized : undefined
+      };
+    });
+    setActiveSession({ ...activeSession, items: updatedItems });
+  };
+
   const recFilteredProducts = recProductSearch.trim() === ''
     ? []
     : products.filter(p => 
@@ -6913,10 +6955,56 @@ export default function FiscalView({
 
   const handleUpdateAssetFiscalQty = (assetId: string, val: number | undefined) => {
     if (!activeSession) return;
-    
-    const updatedAssets = activeSession.assets.map(asset => {
-      if (asset.assetId === assetId) {
+    const normalizedAssets = ensureNormalizedSessionAssets(activeSession.assets, activeAssets);
+    const targetCode = getAssetCode(assetId, '');
+    const bottleTargetCode = targetCode === '863059' ? '198214' : targetCode === '188005' ? '188006' : '';
+    const multiplier = targetCode === '863059' ? 23 : targetCode === '188005' ? 12 : 1;
+
+    const updatedAssets = normalizedAssets.map(asset => {
+      const otherCode = getAssetCode(asset.assetId, asset.assetName);
+      if (asset.assetId === assetId || (targetCode && otherCode === targetCode)) {
         return { ...asset, fiscalQty: val };
+      }
+      if (bottleTargetCode && otherCode === bottleTargetCode) {
+        return { ...asset, fiscalQty: val !== undefined ? val * multiplier : undefined };
+      }
+      return asset;
+    });
+    setActiveSession({ ...activeSession, assets: updatedAssets });
+  };
+
+  const handleUpdateAssetPhysicalQtyByFiscal = (assetId: string, val: number) => {
+    if (!activeSession) return;
+    const sanitized = Math.max(0, Number.isFinite(val) ? Math.floor(val) : 0);
+    const normalizedAssets = ensureNormalizedSessionAssets(activeSession.assets, activeAssets);
+    const targetCode = getAssetCode(assetId, '');
+    const bottleTargetCode = targetCode === '863059' ? '198214' : targetCode === '188005' ? '188006' : '';
+    const multiplier = targetCode === '863059' ? 23 : targetCode === '188005' ? 12 : 1;
+
+    const updatedAssets = normalizedAssets.map(asset => {
+      const otherCode = getAssetCode(asset.assetId, asset.assetName);
+      const applyPhysicalSnapshotEdit = (newPhysical: number) => {
+        const origPhysical = asset.conferentePhysicalQty !== undefined
+          ? asset.conferentePhysicalQty
+          : (Number(asset.physicalQty) || 0);
+        const origRePhysical = asset.fiscalEditedPhysical
+          ? asset.conferenteRePhysicalQty
+          : asset.rePhysicalQty;
+        return {
+          ...asset,
+          conferentePhysicalQty: origPhysical,
+          conferenteRePhysicalQty: origRePhysical,
+          fiscalEditedPhysical: true,
+          physicalQty: asset.rePhysicalQty !== undefined ? asset.physicalQty : newPhysical,
+          rePhysicalQty: asset.rePhysicalQty !== undefined ? newPhysical : undefined
+        };
+      };
+
+      if (asset.assetId === assetId || (targetCode && otherCode === targetCode)) {
+        return applyPhysicalSnapshotEdit(sanitized);
+      }
+      if (bottleTargetCode && otherCode === bottleTargetCode) {
+        return applyPhysicalSnapshotEdit(sanitized * multiplier);
       }
       return asset;
     });
@@ -7183,7 +7271,11 @@ export default function FiscalView({
               timestamp: now,
               action: finalStatus === 'finalizado_ok' ? 'Baixa Concluída - OK' : 'Baixa Concluída com Divergências',
               user: currentUser.name,
-              details: reconciliationNotes.trim() || 'Aferição concluída'
+              details: `${reconciliationNotes.trim() || 'Aferição concluída'}${
+                itemsWithUpdatedFiscal.some(i => i.fiscalEditedPhysical) || assetsWithUpdatedFiscal.some(a => a.fiscalEditedPhysical)
+                  ? ' • Físico ajustado pelo Fiscal (sem impacto na acuracidade do conferente)'
+                  : ''
+              }`
             }
           ]
         };
@@ -9845,6 +9937,7 @@ export default function FiscalView({
                           <button
                             onClick={() => {
                               // Initialize fiscal quantities to empty (undefined) by default until manually entered
+                              const normalizedAuditAssets = ensureNormalizedSessionAssets(audit.assets, activeAssets);
                               const initializedSession = {
                                 ...audit,
                                 items: audit.items.map(i => {
@@ -9852,7 +9945,7 @@ export default function FiscalView({
                                   const fQty = i.fiscalQty !== undefined ? i.fiscalQty : undefined;
                                   return { ...i, fiscalQty: fQty };
                                 }),
-                                assets: audit.assets.map(a => ({
+                                assets: normalizedAuditAssets.map(a => ({
                                   ...a,
                                   fiscalQty: a.fiscalQty !== undefined ? a.fiscalQty : undefined
                                 })),
@@ -14360,16 +14453,33 @@ export default function FiscalView({
                         const localItem = activeSession.items.find(i => i.productCode === item.productCode);
                         return {
                           ...item,
+                          ...(localItem?.fiscalEditedPhysical ? {
+                            physicalQty: localItem.physicalQty,
+                            rePhysicalQty: localItem.rePhysicalQty,
+                            conferentePhysicalQty: localItem.conferentePhysicalQty,
+                            conferenteRePhysicalQty: localItem.conferenteRePhysicalQty,
+                            fiscalEditedPhysical: true
+                          } : {}),
                           fiscalQty: localItem && localItem.fiscalQty !== undefined ? localItem.fiscalQty : item.fiscalQty,
                           comodatoQty: localItem && localItem.comodatoQty !== undefined ? localItem.comodatoQty : item.comodatoQty,
                           recolhaQty: localItem && localItem.recolhaQty !== undefined ? localItem.recolhaQty : item.recolhaQty
                         };
                       });
 
-                      const mergedAssets = currentInAudits.assets.map(asset => {
-                        const localAsset = activeSession.assets.find(a => a.assetId === asset.assetId);
+                      const mergedAssets = ensureNormalizedSessionAssets(currentInAudits.assets, activeAssets).map(asset => {
+                        const normCode = getAssetCode(asset.assetId, asset.assetName);
+                        const localAsset = activeSession.assets.find(a =>
+                          a.assetId === asset.assetId || getAssetCode(a.assetId, a.assetName) === normCode
+                        );
                         return {
                           ...asset,
+                          ...(localAsset?.fiscalEditedPhysical ? {
+                            physicalQty: localAsset.physicalQty,
+                            rePhysicalQty: localAsset.rePhysicalQty,
+                            conferentePhysicalQty: localAsset.conferentePhysicalQty,
+                            conferenteRePhysicalQty: localAsset.conferenteRePhysicalQty,
+                            fiscalEditedPhysical: true
+                          } : {}),
                           fiscalQty: localAsset && localAsset.fiscalQty !== undefined ? localAsset.fiscalQty : asset.fiscalQty,
                           comodatoQty: localAsset && localAsset.comodatoQty !== undefined ? localAsset.comodatoQty : asset.comodatoQty,
                           recolhaQty: localAsset && localAsset.recolhaQty !== undefined ? localAsset.recolhaQty : asset.recolhaQty
@@ -14637,7 +14747,7 @@ export default function FiscalView({
                 {(() => {
                   const visibleItems = activeSession.items.filter(item => {
                     const physical = item.rePhysicalQty !== undefined ? item.rePhysicalQty : item.physicalQty;
-                    const hasPhysicalEntry = (physical > 0) || (item.rePhysicalQty !== undefined);
+                    const hasPhysicalEntry = (physical > 0) || (item.rePhysicalQty !== undefined) || Boolean(item.fiscalEditedPhysical) || (item.conferentePhysicalQty ?? 0) > 0;
                     const hasFiscalEntry = (item.fiscalQty ?? 0) > 0;
                     return hasPhysicalEntry || hasFiscalEntry;
                   });
@@ -14732,12 +14842,30 @@ export default function FiscalView({
                           </div>
 
                           <div className="grid grid-cols-5 gap-2 sm:col-span-8 items-center text-center">
-                            {/* Physical Display */}
+                            {/* Physical Editable Input (Fiscal adjustment without affecting Conferente accuracy) */}
                             <div className="flex flex-col items-center">
                               <span className="text-xxs font-bold text-slate-400 block uppercase mb-1">FÍSICO</span>
-                              <span className="font-mono text-xs font-bold text-slate-900 bg-slate-200 px-2.5 py-1 rounded block w-full max-w-[80px] text-center">
-                                {physical}
-                              </span>
+                              <input
+                                type="number"
+                                min="0"
+                                value={physical}
+                                onFocus={(e) => e.currentTarget.select()}
+                                onChange={(e) => {
+                                  const parsed = e.target.value === '' ? 0 : parseInt(e.target.value, 10);
+                                  handleUpdateItemPhysicalQtyByFiscal(item.productCode, isNaN(parsed) ? 0 : parsed);
+                                }}
+                                title="Editar aferição física (não impacta a acuracidade do conferente)"
+                                className={`w-16 text-xs text-center font-bold rounded p-1 focus:outline-none focus:ring-1 focus:ring-indigo-500 mx-auto block border ${
+                                  item.fiscalEditedPhysical
+                                    ? 'bg-indigo-50 border-indigo-400 text-indigo-900'
+                                    : 'bg-slate-100 border-slate-300 text-slate-900 hover:bg-white'
+                                }`}
+                              />
+                              {item.fiscalEditedPhysical && (
+                                <span className="text-[9px] font-bold text-indigo-700 mt-0.5 leading-tight whitespace-nowrap">
+                                  Ajuste Fiscal ({item.conferenteRePhysicalQty ?? item.conferentePhysicalQty ?? 0})
+                                </span>
+                              )}
                             </div>
 
                             {/* Fiscal Input */}
@@ -14886,12 +15014,48 @@ export default function FiscalView({
                           </div>
 
                           <div className="grid grid-cols-5 gap-2 sm:col-span-8 items-center text-center">
-                            {/* Physical Display */}
+                            {/* Physical Editable Input (Fiscal adjustment without affecting Conferente accuracy) */}
                             <div className="flex flex-col items-center">
                               <span className="text-xxs font-bold text-slate-400 block uppercase mb-1">FÍSICO</span>
-                              <span className="font-mono text-xs font-bold text-slate-900 bg-slate-200 px-2.5 py-1 rounded block w-full max-w-[80px] text-center">
-                                {physical}
-                              </span>
+                              <input
+                                type="number"
+                                min="0"
+                                value={physical}
+                                onFocus={(e) => e.currentTarget.select()}
+                                onChange={(e) => {
+                                  const parsed = e.target.value === '' ? 0 : parseInt(e.target.value, 10);
+                                  handleUpdateAssetPhysicalQtyByFiscal(asset.assetId, isNaN(parsed) ? 0 : parsed);
+                                }}
+                                title="Editar aferição física (não impacta a acuracidade do conferente)"
+                                className={`w-16 text-xs text-center font-bold rounded p-1 focus:outline-none focus:ring-1 focus:ring-indigo-500 mx-auto block border ${
+                                  asset.fiscalEditedPhysical
+                                    ? 'bg-indigo-50 border-indigo-400 text-indigo-900'
+                                    : 'bg-slate-100 border-slate-300 text-slate-900 hover:bg-white'
+                                }`}
+                              />
+                              {asset.fiscalEditedPhysical && (
+                                <span className="text-[9px] font-bold text-indigo-700 mt-0.5 leading-tight whitespace-nowrap">
+                                  Ajuste Fiscal ({asset.conferenteRePhysicalQty ?? asset.conferentePhysicalQty ?? 0})
+                                </span>
+                              )}
+                              {(() => {
+                                if (mappedCode !== '198214' && mappedCode !== '188006') return null;
+                                if (physical > 0) return null;
+                                const crateCode = mappedCode === '198214' ? '863059' : '188005';
+                                const factor = mappedCode === '198214' ? 23 : 12;
+                                const crateAsset = activeSession.assets.find(a => getAssetCode(a.assetId, a.assetName) === crateCode);
+                                const cratePhysical = crateAsset ? (crateAsset.rePhysicalQty !== undefined ? crateAsset.rePhysicalQty : crateAsset.physicalQty) : 0;
+                                if (cratePhysical <= 0) return null;
+                                return (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleUpdateAssetPhysicalQtyByFiscal(asset.assetId, cratePhysical * factor)}
+                                    className="mt-0.5 text-[9px] font-extrabold text-amber-700 bg-amber-100 hover:bg-amber-200 border border-amber-300 rounded px-1.5 py-0.5 cursor-pointer whitespace-nowrap"
+                                  >
+                                    Auto x{factor} ({cratePhysical * factor})
+                                  </button>
+                                );
+                              })()}
                             </div>
 
                             {/* Fiscal Input */}
@@ -15301,7 +15465,7 @@ export default function FiscalView({
       {isCalculatorOpen && (
         <div 
           id="bottle_calculator_window"
-          className="fixed bottom-36 right-6 z-50 bg-slate-900 border border-slate-700 shadow-2xl rounded-2xl w-80 p-5 text-white animate-fade-in"
+          className="fixed bottom-32 right-3 sm:bottom-36 sm:right-6 z-50 bg-slate-900 border border-slate-700 shadow-2xl rounded-2xl w-[calc(100vw-1.5rem)] max-w-xs sm:w-80 p-5 text-white animate-fade-in"
         >
           <div className="flex items-center justify-between border-b border-slate-800 pb-3 mb-4">
             <div className="flex items-center space-x-2 text-amber-400">
@@ -15317,26 +15481,45 @@ export default function FiscalView({
             </button>
           </div>
 
-          <div className="space-y-4">
+          <div className="space-y-3.5">
             <p className="text-[11px] text-slate-300 leading-relaxed">
-              Digite a quantidade de garrafeiras de cada tipo para obter a multiplicação automática por garrafas (600ml x24, 1L x12, 300ml x23).
+              Informe as garrafeiras para calcular automaticamente em garrafas (600ml Âmbar/Verde x24, 1L x12, 300ml x23).
             </p>
 
-            {/* Garrafeira 600ml */}
+            {/* Garrafeira 600ml Âmbar */}
             <div className="space-y-1">
-              <label className="text-[9px] font-bold text-slate-400 uppercase block font-sans">Garrafeira 600ML (x24)</label>
+              <label className="text-[9px] font-bold text-slate-400 uppercase block font-sans">Garrafeira 600ML Âmbar (x24)</label>
               <div className="flex items-center space-x-2">
                 <input
                   type="number"
                   min="0"
                   placeholder="Qtd"
-                  value={calc600}
-                  onChange={(e) => setCalc600(e.target.value === '' ? '' : Number(e.target.value))}
+                  value={calc600Ambar}
+                  onChange={(e) => setCalc600Ambar(e.target.value === '' ? '' : Number(e.target.value))}
                   className="bg-slate-800 border border-slate-700 rounded-lg px-2 py-1 text-xs text-white focus:outline-none focus:ring-1 focus:ring-amber-500 w-full font-mono font-bold"
                 />
                 <span className="text-xs text-slate-400 font-bold shrink-0">➔</span>
                 <div className="bg-slate-800 border border-slate-700 rounded-lg px-2 py-1 text-xs text-amber-400 font-mono font-extrabold w-28 text-center shrink-0">
-                  {calc600 !== '' ? calc600 * 24 : 0} <span className="text-[9px] text-slate-400 uppercase font-sans font-bold">gf</span>
+                  {calc600Ambar !== '' ? calc600Ambar * 24 : 0} <span className="text-[9px] text-slate-400 uppercase font-sans font-bold">gf</span>
+                </div>
+              </div>
+            </div>
+
+            {/* Garrafeira 600ml Verde */}
+            <div className="space-y-1">
+              <label className="text-[9px] font-bold text-slate-400 uppercase block font-sans">Garrafeira 600ML Verde (x24)</label>
+              <div className="flex items-center space-x-2">
+                <input
+                  type="number"
+                  min="0"
+                  placeholder="Qtd"
+                  value={calc600Verde}
+                  onChange={(e) => setCalc600Verde(e.target.value === '' ? '' : Number(e.target.value))}
+                  className="bg-slate-800 border border-slate-700 rounded-lg px-2 py-1 text-xs text-white focus:outline-none focus:ring-1 focus:ring-emerald-500 w-full font-mono font-bold"
+                />
+                <span className="text-xs text-slate-400 font-bold shrink-0">➔</span>
+                <div className="bg-slate-800 border border-slate-700 rounded-lg px-2 py-1 text-xs text-emerald-400 font-mono font-extrabold w-28 text-center shrink-0">
+                  {calc600Verde !== '' ? calc600Verde * 24 : 0} <span className="text-[9px] text-slate-400 uppercase font-sans font-bold">gf</span>
                 </div>
               </div>
             </div>
@@ -15380,67 +15563,109 @@ export default function FiscalView({
             </div>
 
             {/* Apply & Reset Buttons */}
-            <div className="pt-2 flex space-x-2">
+            <div className="pt-2 space-y-2">
+              {activeSession ? (
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const has600Ambar = calc600Ambar !== '';
+                      const has600Verde = calc600Verde !== '';
+                      const ambarCrates = has600Ambar ? Math.max(0, Math.round(Number(calc600Ambar) || 0)) : 0;
+                      const verdeCrates = has600Verde ? Math.max(0, Math.round(Number(calc600Verde) || 0)) : 0;
+
+                      const updatedAssets = ensureNormalizedSessionAssets(activeSession.assets, activeAssets).map(asset => {
+                        const code = getAssetCode(asset.assetId, asset.assetName);
+                        let updatedFiscal = asset.fiscalQty;
+
+                        if (has600Ambar || has600Verde) {
+                          if (code === '899599') updatedFiscal = ambarCrates + verdeCrates;
+                          else if (code === '27983' && has600Ambar) updatedFiscal = ambarCrates * 24;
+                          else if (code === '786238' && has600Verde) updatedFiscal = verdeCrates * 24;
+                        }
+                        if (calc1L !== '') {
+                          if (code === '188005') updatedFiscal = Number(calc1L);
+                          else if (code === '188006') updatedFiscal = Number(calc1L) * 12;
+                        }
+                        if (calc300 !== '') {
+                          if (code === '863059') updatedFiscal = Number(calc300);
+                          else if (code === '198214') updatedFiscal = Number(calc300) * 23;
+                        }
+
+                        return { ...asset, fiscalQty: updatedFiscal };
+                      });
+                      setActiveSession({ ...activeSession, assets: updatedAssets });
+                      alert('Quantidades aplicadas com sucesso no Saldo Fiscal!');
+                    }}
+                    className="bg-amber-500 hover:bg-amber-600 text-slate-950 py-1.5 px-2 rounded-lg text-[10px] font-bold uppercase transition cursor-pointer"
+                  >
+                    Aplicar Saldo Fiscal
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const has600Ambar = calc600Ambar !== '';
+                      const has600Verde = calc600Verde !== '';
+                      const ambarCrates = has600Ambar ? Math.max(0, Math.round(Number(calc600Ambar) || 0)) : 0;
+                      const verdeCrates = has600Verde ? Math.max(0, Math.round(Number(calc600Verde) || 0)) : 0;
+
+                      const updatedAssets = ensureNormalizedSessionAssets(activeSession.assets, activeAssets).map(asset => {
+                        const code = getAssetCode(asset.assetId, asset.assetName);
+                        let newPhys: number | null = null;
+                        if (has600Ambar || has600Verde) {
+                          if (code === '899599') newPhys = ambarCrates + verdeCrates;
+                          else if (code === '27983' && has600Ambar) newPhys = ambarCrates * 24;
+                          else if (code === '786238' && has600Verde) newPhys = verdeCrates * 24;
+                        }
+                        if (calc1L !== '') {
+                          if (code === '188005') newPhys = Math.max(0, Math.round(Number(calc1L) || 0));
+                          else if (code === '188006') newPhys = Math.max(0, Math.round(Number(calc1L) || 0) * 12);
+                        }
+                        if (calc300 !== '') {
+                          if (code === '863059') newPhys = Math.max(0, Math.round(Number(calc300) || 0));
+                          else if (code === '198214') newPhys = Math.max(0, Math.round(Number(calc300) || 0) * 23);
+                        }
+                        if (newPhys === null) return asset;
+                        const origPhysical = asset.conferentePhysicalQty !== undefined
+                          ? asset.conferentePhysicalQty
+                          : (Number(asset.physicalQty) || 0);
+                        const origRePhysical = asset.fiscalEditedPhysical
+                          ? asset.conferenteRePhysicalQty
+                          : asset.rePhysicalQty;
+                        return {
+                          ...asset,
+                          conferentePhysicalQty: origPhysical,
+                          conferenteRePhysicalQty: origRePhysical,
+                          fiscalEditedPhysical: true,
+                          physicalQty: asset.rePhysicalQty !== undefined ? asset.physicalQty : newPhys,
+                          rePhysicalQty: asset.rePhysicalQty !== undefined ? newPhys : undefined
+                        };
+                      });
+                      setActiveSession({ ...activeSession, assets: updatedAssets });
+                      alert('Quantidades aplicadas no Físico (sem impactar a acuracidade do conferente)!');
+                    }}
+                    className="bg-indigo-600 hover:bg-indigo-700 text-white py-1.5 px-2 rounded-lg text-[10px] font-bold uppercase transition cursor-pointer"
+                  >
+                    Aplicar Físico
+                  </button>
+                </div>
+              ) : (
+                <div className="w-full text-center text-[10px] text-slate-500 py-1 font-sans">
+                  Abra uma rota para aplicar na conciliação
+                </div>
+              )}
               <button
                 type="button"
                 onClick={() => {
-                  setCalc600('');
+                  setCalc600Ambar('');
+                  setCalc600Verde('');
                   setCalc1L('');
                   setCalc300('');
                 }}
-                className="w-1/2 bg-slate-800 hover:bg-slate-750 text-slate-300 py-1.5 rounded-lg text-[10px] font-bold uppercase transition"
+                className="w-full bg-slate-800 hover:bg-slate-750 text-slate-300 py-1.5 rounded-lg text-[10px] font-bold uppercase transition cursor-pointer"
               >
-                Limpar
+                Limpar Campos
               </button>
-              {activeSession ? (
-                <button
-                  type="button"
-                  onClick={() => {
-                    const updatedAssets = activeSession.assets.map(asset => {
-                      const code = getAssetCode(asset.assetId, asset.assetName);
-                      let updatedFiscal = asset.fiscalQty;
-
-                      // Apply 600ml calculations
-                      if (calc600 !== '') {
-                        if (code === '899599') {
-                          updatedFiscal = Number(calc600);
-                        } else if (code === '786238' || code === '27983') {
-                          updatedFiscal = Number(calc600) * 24;
-                        }
-                      }
-
-                      // Apply 1L calculations
-                      if (calc1L !== '') {
-                        if (code === '188005') {
-                          updatedFiscal = Number(calc1L);
-                        } else if (code === '188006') {
-                          updatedFiscal = Number(calc1L) * 12;
-                        }
-                      }
-
-                      // Apply 300ml calculations
-                      if (calc300 !== '') {
-                        if (code === '863059') {
-                          updatedFiscal = Number(calc300);
-                        } else if (code === '198214') {
-                          updatedFiscal = Number(calc300) * 23;
-                        }
-                      }
-
-                      return { ...asset, fiscalQty: updatedFiscal };
-                    });
-                    setActiveSession({ ...activeSession, assets: updatedAssets });
-                    alert('Quantidades de todas as garrafeiras aplicadas com sucesso no saldo fiscal!');
-                  }}
-                  className="w-1/2 bg-amber-500 hover:bg-amber-600 text-slate-950 py-1.5 rounded-lg text-[10px] font-bold uppercase transition"
-                >
-                  Aplicar Saldo
-                </button>
-              ) : (
-                <div className="w-1/2 text-center text-[9px] text-slate-500 py-1.5 font-sans">
-                  Abra uma rota para aplicar
-                </div>
-              )}
             </div>
           </div>
         </div>

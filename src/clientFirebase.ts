@@ -5,6 +5,7 @@ import {
   memoryLocalCache,
   doc,
   getDoc,
+  getDocFromServer,
   getDocs,
   setDoc,
   deleteDoc,
@@ -19,6 +20,33 @@ import firebaseConfig from "../firebase-applet-config.json";
 import { DEFAULT_USERS, DEFAULT_DRIVERS, DEFAULT_VEHICLES, DEFAULT_PRODUCTS, DEFAULT_ACTIVE_ASSETS, DEFAULT_EMPILHADORES, DEFAULT_CARREGAMENTOS } from "./data";
 import { FIREBASE_PRESETS } from "./firebasePresets";
 import { isAutoScheduleEnabled, getCurrentScheduledPreset } from "./utils/databaseScheduler";
+import { fetchAndMergeClientRecoverySources } from "./utils/retroactiveRecovery";
+
+export enum OperationType {
+  CREATE = 'create',
+  UPDATE = 'update',
+  DELETE = 'delete',
+  LIST = 'list',
+  GET = 'get',
+  WRITE = 'write',
+}
+
+export interface FirestoreErrorInfo {
+  error: string;
+  operationType: OperationType;
+  path: string | null;
+  authInfo: {
+    userId?: string | null;
+    email?: string | null;
+    emailVerified?: boolean | null;
+    isAnonymous?: boolean | null;
+    tenantId?: string | null;
+    providerInfo?: {
+      providerId?: string | null;
+      email?: string | null;
+    }[];
+  };
+}
 
 // Silence verbose or harmless Firestore warnings/info logs in browser
 try {
@@ -229,9 +257,49 @@ export function isPermissionError(err: any): boolean {
   );
 }
 
-export function checkPermissionError(err: any) {
+function buildFirestoreErrorInfo(error: unknown, operationType: OperationType, path: string | null): FirestoreErrorInfo {
+  let currentUser: any = null;
+  try {
+    currentUser = getAuth().currentUser;
+  } catch {
+    currentUser = null;
+  }
+  return {
+    error: error instanceof Error ? error.message : String(error),
+    operationType,
+    path,
+    authInfo: {
+      userId: currentUser?.uid ?? null,
+      email: currentUser?.email ?? null,
+      emailVerified: currentUser?.emailVerified ?? null,
+      isAnonymous: currentUser?.isAnonymous ?? null,
+      tenantId: currentUser?.tenantId ?? null,
+      providerInfo: Array.isArray(currentUser?.providerData)
+        ? currentUser.providerData.map((provider: any) => ({
+            providerId: provider?.providerId ?? null,
+            email: provider?.email ?? null,
+          }))
+        : [],
+    },
+  };
+}
+
+let permissionFallbackDispatched = false;
+
+export function checkPermissionError(
+  err: any,
+  operationType: OperationType = OperationType.LIST,
+  path: string | null = null
+) {
   if (!err || !isPermissionError(err)) return;
-  console.warn("[ClientFirebase] Aviso de permissões no cliente Firestore:", err?.message || err);
+  const errInfo = buildFirestoreErrorInfo(err, operationType, path);
+  console.error('Firestore Error: ', JSON.stringify(errInfo));
+  hasClientPermissionError = true;
+  if (typeof window !== 'undefined' && !permissionFallbackDispatched) {
+    permissionFallbackDispatched = true;
+    window.dispatchEvent(new Event('client_firestore_permission_denied'));
+    window.dispatchEvent(new CustomEvent('firestore_permission_fallback', { detail: errInfo }));
+  }
   scheduleAutoRecovery('permission');
 }
 
@@ -274,15 +342,34 @@ function checkQuotaError(err: any) {
 function scheduleAutoRecovery(kind: 'permission' | 'quota') {
   if (kind === 'permission') {
     if (permissionRetryTimer) return; // já agendado
-    const delay = Math.min(MAX_AUTO_RETRY_DELAY_MS, 2000 * Math.pow(2, permissionRetryAttempts));
+    const delay = Math.min(MAX_AUTO_RETRY_DELAY_MS, 5000 * Math.pow(2, permissionRetryAttempts));
     permissionRetryAttempts++;
-    permissionRetryTimer = setTimeout(() => {
+    permissionRetryTimer = setTimeout(async () => {
       permissionRetryTimer = null;
-      console.log(`[ClientFirebase] Retomando após permission-denied (tentativa ${permissionRetryAttempts})...`);
-      hasClientPermissionError = false;
-      if (typeof window !== 'undefined') {
-        window.dispatchEvent(new Event('client_firestore_permission_restored'));
-        window.dispatchEvent(new CustomEvent('firestore_request_reattach'));
+      if (!firestoreInstance) return;
+      try {
+        // Test server read quietly before toggling permission flags back on
+        await getDocFromServer(doc(firestoreInstance, 'test', 'connection'));
+        hasClientPermissionError = false;
+        permissionFallbackDispatched = false;
+        permissionRetryAttempts = 0;
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new Event('client_firestore_permission_restored'));
+          window.dispatchEvent(new CustomEvent('firestore_request_reattach'));
+        }
+      } catch (probeErr: any) {
+        if (isPermissionError(probeErr)) {
+          // Keep operating cleanly on Express /api/db fallback and schedule next probe
+          scheduleAutoRecovery('permission');
+        } else {
+          // Error wasn't permission-denied (e.g. offline/404-like), allow reattach attempt
+          hasClientPermissionError = false;
+          permissionFallbackDispatched = false;
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(new Event('client_firestore_permission_restored'));
+            window.dispatchEvent(new CustomEvent('firestore_request_reattach'));
+          }
+        }
       }
     }, delay);
   } else {
@@ -306,6 +393,8 @@ function scheduleAutoRecovery(kind: 'permission' | 'quota') {
 // lento do que precisa ser.
 function markSyncSuccess() {
   lastSuccessfulSyncTime = Date.now();
+  hasClientPermissionError = false;
+  permissionFallbackDispatched = false;
   if (permissionRetryAttempts > 0 || quotaRetryAttempts > 0) {
     permissionRetryAttempts = 0;
     quotaRetryAttempts = 0;
@@ -714,13 +803,14 @@ export async function saveDocsToFirestore(colName: string, items: any[], syncDel
       const docId = getDocIdForCollection(targetCol, rawItem);
       currentDocIds.add(docId);
 
-      const candidate = rawItem.id === docId ? rawItem : { ...rawItem, id: docId };
+      const preservedId = targetCol === "users" && rawItem.id ? rawItem.id : docId;
+      const candidate = rawItem.id === preservedId ? rawItem : { ...rawItem, id: preservedId };
       const newJson = canonicalJson(candidate);
       const cachedJson = colCache.get(docId);
 
       if (forceWrite || cachedJson !== newJson) {
         const cleanItem = JSON.parse(JSON.stringify(candidate));
-        cleanItem.id = docId;
+        cleanItem.id = preservedId;
         opsToSet.push({ id: docId, data: cleanItem, json: newJson });
       }
     }
@@ -793,7 +883,9 @@ export async function saveTargetedBatchToFirestore(
       const targetCol = COLLECTION_MAP[op.colName] || op.colName;
       const cleanItem = JSON.parse(JSON.stringify(op.item));
       const docId = getDocIdForCollection(targetCol, cleanItem);
-      cleanItem.id = docId;
+      if (targetCol !== "users" || !cleanItem.id) {
+        cleanItem.id = docId;
+      }
       return {
         targetCol,
         docId,
@@ -850,40 +942,49 @@ export async function saveTargetedBatchToFirestore(
 
 export async function saveDirectlyToFirestore(payload: any, forceWrite: boolean = false, syncDeletions: boolean = true): Promise<boolean> {
   const db = getClientFirestore();
-  if (!db || !payload) return false;
+  if (!db || !payload || hasClientPermissionError) return false;
   try {
     const savePromise = (async () => {
       const keys = Object.keys(payload);
-      await Promise.all(
-        keys.map(async (key) => {
+      const results = await Promise.all(
+        keys.map(async (key): Promise<boolean> => {
           const colName = COLLECTION_MAP[key] || key;
           const rawData = payload[key];
-          if (rawData === undefined) return;
+          if (rawData === undefined) return true;
 
           if (colName === "customManual") {
             const docRef = doc(db, "customManual", "main");
             const htmlContent = typeof rawData === "string" ? rawData : rawData?.html || rawData?.content || "";
             await setDoc(docRef, { html: htmlContent, updatedAt: new Date().toISOString() });
-            return;
+            return true;
           }
 
           if (Array.isArray(rawData)) {
-            await saveDocsToFirestore(colName, rawData, syncDeletions, forceWrite);
+            return await saveDocsToFirestore(colName, rawData, syncDeletions, forceWrite);
           }
+
+          return true;
         })
       );
-      return true;
+      return results.every(Boolean);
     })();
 
     const timeoutPromise = new Promise<boolean>((resolve) => {
       setTimeout(() => {
-        resolve(true);
+        console.warn("[ClientFirebase] Timeout (15s) ao aguardar confirmação de gravação no Firestore; acionando fallback/servidor.");
+        resolve(false);
       }, 15000);
     });
 
-    return await Promise.race([savePromise, timeoutPromise]);
+    const ok = await Promise.race([savePromise, timeoutPromise]);
+    if (ok) {
+      markSyncSuccess();
+    }
+    return ok;
   } catch (err) {
     console.warn("[ClientFirebase] Erro ao persistir no Firestore:", err);
+    if (isPermissionError(err)) checkPermissionError(err, OperationType.WRITE, "batch");
+    if (isQuotaError(err)) checkQuotaError(err);
     return false;
   }
 }
@@ -1033,7 +1134,8 @@ export function subscribeToFirestore(
   const initializedCollections = new Set<string>();
 
   const normalizeCollectionDoc = (colName: string, docId: string, data: any) => {
-    const itemWithId = { ...data, id: docId };
+    const resolvedId = colName === "users" ? (data?.id || docId) : docId;
+    const itemWithId = { ...data, id: resolvedId };
     if (colName === "audits") {
       return {
         ...itemWithId,
@@ -1084,14 +1186,25 @@ export function subscribeToFirestore(
             window.dispatchEvent(new CustomEvent('firestore_synced', { detail: { time: lastSuccessfulSyncTime } }));
           }
 
-          // Seed defaults directly to Firestore ONLY if primary static collections are completely empty and confirmed by server (not local cache)
-          if (!snapshot.metadata.fromCache && snapshot.empty && (colName === "users" || colName === "drivers" || colName === "vehicles" || colName === "products" || colName === "activeAssets")) {
-            fetch('/api/db')
-              .then(res => res.ok ? res.json() : null)
-              .then(resData => {
-                const srvDb = resData?.db;
-                const itemsToSeed = srvDb && Array.isArray(srvDb[colName]) && srvDb[colName].length > 0
-                  ? srvDb[colName]
+          // Seed consolidated historical + default records when server collections are empty (unless platform was explicitly reset)
+          const wasExplicitlyReset = typeof window !== 'undefined' && localStorage.getItem('logiroute_explicit_reset') === 'true';
+          if (
+            !wasExplicitlyReset &&
+            !snapshot.metadata.fromCache &&
+            snapshot.empty &&
+            (colName === "users" ||
+              colName === "drivers" ||
+              colName === "vehicles" ||
+              colName === "products" ||
+              colName === "activeAssets" ||
+              colName === "audits" ||
+              colName === "importedRoutes" ||
+              colName === "fiscalAlerts")
+          ) {
+            fetchAndMergeClientRecoverySources()
+              .then(({ db: recoveredDb }) => {
+                const itemsToSeed = Array.isArray(recoveredDb[colName]) && recoveredDb[colName].length > 0
+                  ? recoveredDb[colName]
                   : (colName === "users" ? DEFAULT_USERS :
                      colName === "drivers" ? DEFAULT_DRIVERS :
                      colName === "vehicles" ? DEFAULT_VEHICLES :
@@ -1099,6 +1212,8 @@ export function subscribeToFirestore(
                      colName === "activeAssets" ? DEFAULT_ACTIVE_ASSETS : []);
 
                 if (itemsToSeed && itemsToSeed.length > 0) {
+                  combinedDb[colName] = itemsToSeed;
+                  onUpdate({ [colName]: itemsToSeed });
                   saveDocsToFirestore(colName, itemsToSeed);
                 }
               })
@@ -1205,13 +1320,13 @@ export function subscribeToFirestore(
 
 function handleSubscriptionError(error: any, colName: string, generation: number, attach: (c: string) => void) {
   if (isPermissionError(error)) {
-    checkPermissionError(error);
+    checkPermissionError(error, OperationType.LIST, colName);
   } else if (isQuotaError(error)) {
     checkQuotaError(error);
   } else {
     console.warn(`[ClientFirebase] Listener da coleção '${colName}' caiu (${error?.code || error}). Reagendando...`);
   }
-  if (generation === reconnectGeneration) {
+  if (generation === reconnectGeneration && !hasClientPermissionError) {
     scheduleCollectionRetry(colName, generation, attach);
   }
 }

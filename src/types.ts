@@ -61,6 +61,10 @@ export interface AuditItem {
   fiscalQty?: number;
   // Second physical count if re-audit was requested
   rePhysicalQty?: number;
+  // Preserved conferente snapshot when fiscal adjusts physical count (never penalizes accuracy)
+  conferentePhysicalQty?: number;
+  conferenteRePhysicalQty?: number;
+  fiscalEditedPhysical?: boolean;
   // Original expected spreadsheet quantity
   expectedQty?: number;
   comodatoQty?: number;
@@ -74,6 +78,9 @@ export interface AuditAssetItem {
   physicalQty: number;
   fiscalQty?: number;
   rePhysicalQty?: number;
+  conferentePhysicalQty?: number;
+  conferenteRePhysicalQty?: number;
+  fiscalEditedPhysical?: boolean;
   comodatoQty?: number;
   recolhaQty?: number;
 }
@@ -109,6 +116,7 @@ export interface AuditSession {
   
   status: AuditStatus;
   conferenteId?: string;    // Who did physical audit
+  conferenteUsername?: string; // Canonical login/username of who did physical audit
   auxiliarId?: string;      // Who did fiscal audit
   
   items: AuditItem[];       // Finished products
@@ -284,21 +292,15 @@ export function isTreatableAssetId(assetId: string): boolean {
 }
 
 export function getAssetCode(assetId: string, assetName: string): string {
-  const id = assetId.toLowerCase();
-  const normName = assetName.toUpperCase().replace(/\s+/g, '');
-  
-  if (normName.includes('GARRAFEIRA1L')) return '188005';
-  if (normName.includes('GARRAFEIRA600')) return '899599';
-  if (normName.includes('GARRAFEIRA300')) return '863059';
-  if (normName.includes('VERDE600') || normName.includes('600MLVERDE') || normName.includes('600VERDE')) return '786238';
-  if (normName.includes('ÂMBAR') || normName.includes('AMBAR')) return '27983';
-  if (normName.includes('GARRAFA1L')) return '188006';
-  if (normName.includes('GARRAFA300')) return '198214';
-  
-  if (['27983', '188006', '198214', '786238', '188005', '863059', '899599'].includes(assetId)) {
-    return assetId;
-  }
-  
+  const rawId = (assetId || '').trim();
+  const id = rawId.toLowerCase();
+  const strippedNumericId = rawId.replace(/^0+/, '');
+  const normName = (assetName || '').toUpperCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/\s+/g, '');
+
+  const canonicalCodes = ['27983', '188006', '198214', '786238', '188005', '863059', '899599'];
+  if (canonicalCodes.includes(rawId)) return rawId;
+  if (canonicalCodes.includes(strippedNumericId)) return strippedNumericId;
+
   if (id === 'gf_1l') return '188005';
   if (id === 'gf_600') return '899599';
   if (id === 'gf_300') return '863059';
@@ -307,7 +309,20 @@ export function getAssetCode(assetId: string, assetName: string): string {
   if (id === 'g_1l') return '188006';
   if (id === 'g_300') return '198214';
 
-  return assetId;
+  if (normName.includes('GARRAFEIRA1L') || normName.includes('GARRAFEIRA1LITRO') || normName.includes('CX1L')) return '188005';
+  if (normName.includes('GARRAFEIRA600') || normName.includes('CX600')) return '899599';
+  if (normName.includes('GARRAFEIRA300') || normName.includes('CAIXA300') || normName.includes('CX300')) return '863059';
+  if (normName.includes('VERDE600') || normName.includes('600MLVERDE') || normName.includes('600VERDE')) return '786238';
+  if (normName.includes('AMBAR')) return '27983';
+  if (normName.includes('GARRAFA1L') || normName.includes('GARRAFA1LITRO')) return '188006';
+  if (normName.includes('GARRAFA300') || (normName.includes('300ML') && !normName.includes('GARRAFEIRA') && !normName.includes('CAIXA') && (normName.includes('GARRAFA') || normName.includes('GFA') || normName.includes('RET') || normName.includes('LITRINHO')))) {
+    return '198214';
+  }
+  if (normName.includes('300ML') && (normName.includes('GARRAFEIRA') || normName.includes('CAIXA') || normName.includes('ENGRA'))) {
+    return '863059';
+  }
+
+  return rawId || assetId;
 }
 
 export function getAssetCanonicalName(code: string): string {

@@ -47,9 +47,10 @@ import {
   CarregamentoProcess, 
   FiscalAlert 
 } from '../types';
-import { getActiveFirebaseConfig, getClientFirestore } from '../clientFirebase';
+import { getActiveFirebaseConfig, getClientFirestore, saveDocsToFirestore } from '../clientFirebase';
 import { doc, setDoc, collection } from 'firebase/firestore';
 import { parseAndProcessFile, ProcessImportResult } from '../utils/excelImportHelper';
+import { fetchAndMergeClientRecoverySources } from '../utils/retroactiveRecovery';
 
 interface ExportDataViewProps {
   currentUser: User;
@@ -701,42 +702,121 @@ export default function ExportDataView({
     }
   };
 
-  // Save Retroactive Audit Import to Firestore
+  // Full 1-click recovery of all historical & retroactive records (Backup Jul-Ago/26 + Retro Fev/26 + Server Set/26)
+  const handleRecoverAllHistoricalRecords = async () => {
+    setIsImporting(true);
+    setExportSuccessMsg('Consolidando todos os registros anteriores (Fev/26, Jul/26, Ago/26, Set/26)...');
+    try {
+      try { localStorage.removeItem('logiroute_explicit_reset'); } catch (e) {}
+      await fetch('/api/recover-historical', { method: 'POST' }).catch(() => null);
+      const { db: mergedDb, stats } = await fetchAndMergeClientRecoverySources({
+        users,
+        drivers,
+        vehicles,
+        products,
+        activeAssets,
+        audits,
+        importedRoutes,
+        vales,
+        fiscalAlerts,
+        carregamentoProcesses: carregamentos
+      });
+
+      await fetch('/api/db', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ db: mergedDb })
+      }).catch(() => null);
+
+      window.dispatchEvent(new CustomEvent('force_database_apply', { detail: mergedDb }));
+
+      let cloudSynced = false;
+      if (getClientFirestore()) {
+        const okAudits = await saveDocsToFirestore('audits', mergedDb.audits || []);
+        const okRoutes = await saveDocsToFirestore('importedRoutes', mergedDb.importedRoutes || []);
+        const okDrivers = await saveDocsToFirestore('drivers', mergedDb.drivers || []);
+        const okAlerts = await saveDocsToFirestore('fiscalAlerts', mergedDb.fiscalAlerts || []);
+        cloudSynced = Boolean(okAudits && okRoutes && okDrivers && okAlerts);
+      }
+
+      setExportSuccessMsg(
+        `Histórico completo consolidado! ${stats.audits} auditorias, ${stats.importedRoutes} rotas, ${stats.fiscalAlerts} alertas e ${stats.drivers} motoristas carregados.` +
+        (cloudSynced ? ' Sincronizado também no Cloud Firestore.' : ' Salvo no servidor local (Firestore aguardando liberação de regras).')
+      );
+    } catch (err: any) {
+      console.error('Erro na recuperação histórica completa:', err);
+      alert('Falha ao consolidar histórico: ' + (err?.message || 'Erro desconhecido'));
+    } finally {
+      setIsImporting(false);
+    }
+  };
+
+  // Save Retroactive Audit Import to Server + Firestore
   const handleConfirmSaveRetroAudits = async () => {
     if (!retroImportResult || retroImportResult.auditsToSave.length === 0) return;
 
     setIsImporting(true);
-    setExportSuccessMsg(`Gravando ${retroImportResult.auditsToSave.length} auditorias e ${retroImportResult.unregisteredDriversCount} motoristas no banco '${activeProjectId}'...`);
+    setExportSuccessMsg(`Gravando ${retroImportResult.auditsToSave.length} auditorias e ${retroImportResult.unregisteredDriversCount} motoristas...`);
 
     try {
+      try { localStorage.removeItem('logiroute_explicit_reset'); } catch (e) {}
+
+      const mergedDrivers = [...drivers];
+      retroImportResult.newDriversToSave.forEach(drv => {
+        if (!mergedDrivers.some(d => d.id === drv.id)) {
+          mergedDrivers.push(drv);
+        }
+      });
+
+      const mergedAudits = [...audits];
+      retroImportResult.auditsToSave.forEach(newAudit => {
+        const idx = mergedAudits.findIndex(a => a.id === newAudit.id || (a.routeMap === newAudit.routeMap && a.arrivalDate === newAudit.arrivalDate));
+        if (idx >= 0) {
+          if (mergedAudits[idx].isEstimated) {
+            mergedAudits[idx] = { ...mergedAudits[idx], ...newAudit };
+          }
+        } else {
+          mergedAudits.push(newAudit);
+        }
+      });
+
+      // Always persist to Express server first
+      await fetch('/api/db', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ db: { drivers: mergedDrivers, audits: mergedAudits } })
+      }).catch(() => {});
+
+      window.dispatchEvent(new CustomEvent('force_database_apply', { detail: { drivers: mergedDrivers, audits: mergedAudits } }));
+
       const db = getClientFirestore();
-      let totalSavedAudits = 0;
-      let totalSavedDrivers = 0;
+      let totalSavedAudits = retroImportResult.auditsToSave.length;
+      let cloudSynced = false;
 
       if (db) {
-        for (const drv of retroImportResult.newDriversToSave) {
-          const drvRef = doc(collection(db, 'drivers'), drv.id);
-          await setDoc(drvRef, drv, { merge: true });
-          totalSavedDrivers++;
-        }
-
-        for (const audit of retroImportResult.auditsToSave) {
-          const auditRef = doc(collection(db, 'audits'), audit.id);
-          const auditData = { ...audit };
-          await setDoc(auditRef, auditData, { merge: true });
-          totalSavedAudits++;
+        try {
+          for (const drv of retroImportResult.newDriversToSave) {
+            const drvRef = doc(collection(db, 'drivers'), drv.id);
+            await setDoc(drvRef, drv, { merge: true });
+          }
+          for (const audit of retroImportResult.auditsToSave) {
+            const auditRef = doc(collection(db, 'audits'), audit.id);
+            await setDoc(auditRef, { ...audit }, { merge: true });
+          }
+          cloudSynced = true;
+        } catch (fsErr) {
+          console.warn('[ExportDataView] Firestore bloqueado, dados mantidos no servidor local:', fsErr);
         }
       }
 
-      setExportSuccessMsg(`Importação concluída com sucesso! ${totalSavedAudits} registros gravados. Atualizando...`);
+      setExportSuccessMsg(
+        `Importação concluída com sucesso! ${totalSavedAudits} registros gravados` +
+        (cloudSynced ? ` no servidor e no Firestore (${activeProjectId}).` : ' no servidor local.')
+      );
       setRetroImportResult(null);
-
-      setTimeout(() => {
-        window.location.reload();
-      }, 1500);
     } catch (err: any) {
       console.error('Erro ao salvar auditorias retroativas:', err);
-      alert('Falha ao salvar no Firestore: ' + (err?.message || 'Erro desconhecido'));
+      alert('Falha ao salvar registros retroativos: ' + (err?.message || 'Erro desconhecido'));
     } finally {
       setIsImporting(false);
     }
@@ -1256,6 +1336,19 @@ export default function ExportDataView({
             accept=".xlsx,.xls,.csv,.json"
             className="hidden"
           />
+
+          <button
+            onClick={handleRecoverAllHistoricalRecords}
+            disabled={isProcessingRetro || isImporting}
+            className="bg-emerald-600 hover:bg-emerald-700 active:scale-98 text-white font-black text-xs px-5 py-3 rounded-xl flex items-center space-x-2 shadow-md shadow-emerald-600/20 transition cursor-pointer"
+          >
+            {isImporting ? (
+              <RefreshCw className="h-4 w-4 animate-spin text-white" />
+            ) : (
+              <Database className="h-4 w-4 text-white" />
+            )}
+            <span>Recuperar &amp; Sincronizar Histórico Completo (Fev–Set/26)</span>
+          </button>
 
           <button
             onClick={handleImportPreloadedRetroJson}

@@ -11,6 +11,7 @@ import ExportDataView from './ExportDataView';
 import EfdHistogramaDashboard from './EfdHistogramaDashboard';
 import RefugosAvariasDashboard, { RefugosSubTab } from './RefugosAvariasDashboard';
 import { computeRefugoAnalytics, normalizePersonKey, GlobalPersonRefugoItem, isOfficiallyRegisteredDriver } from '../utils/refugoAnalytics';
+import { calculateAuditAccuracy as calcAuditAccuracyShared, getConferenteCountSnapshot } from '../utils/ligaAnalytics';
 import { EFD_REAL_RECORDS_160 } from '../efdRecords160';
 // @ts-ignore
 import mammoth from 'mammoth';
@@ -894,55 +895,8 @@ export default function GestorDashboard({
   const [newDrvCpf, setNewDrvCpf] = useState('');
   const [editingTempDriverId, setEditingTempDriverId] = useState('');
 
-  // Function to calculate accuracy rate based on recheck history
-  const calculateAuditAccuracy = (audit: AuditSession): number => {
-    if (!audit) return 100;
-    // A recheck occurred if the audit went through "reconferencia" state or has any rePhysicalQty set
-    const hasReconf = (audit.history || []).some(h => 
-      (h?.action || '').toLowerCase().includes('reconferência') || 
-      (h?.action || '').toLowerCase().includes('recontagem')
-    ) || (audit.items || []).some(i => i.rePhysicalQty !== undefined) || (audit.assets || []).some(a => a.rePhysicalQty !== undefined);
-
-    if (!hasReconf) {
-      return 100; // If no recheck was requested, conferente's initial count is considered 100% correct
-    }
-
-    let totalConferente = 0;
-    let qtyDivergente = 0;
-    let changedAny = false;
-
-    (audit.items || []).forEach(item => {
-      const initial = item.physicalQty;
-      const final = item.rePhysicalQty !== undefined ? item.rePhysicalQty : item.physicalQty;
-      totalConferente += final;
-      const diff = Math.abs(final - initial);
-      qtyDivergente += diff;
-      if (diff > 0) {
-        changedAny = true;
-      }
-    });
-
-    (audit.assets || []).forEach(asset => {
-      const initial = asset.physicalQty;
-      const final = asset.rePhysicalQty !== undefined ? asset.rePhysicalQty : asset.physicalQty;
-      totalConferente += final;
-      const diff = Math.abs(final - initial);
-      qtyDivergente += diff;
-      if (diff > 0) {
-        changedAny = true;
-      }
-    });
-
-    if (!changedAny) {
-      return 100; // If nothing changed during recheck, accuracy is 100%
-    }
-
-    if (totalConferente === 0) {
-      return qtyDivergente === 0 ? 100 : 0;
-    }
-
-    return Math.max(0, (1 - qtyDivergente / totalConferente) * 100);
-  };
+  // Function to calculate accuracy rate based on conferente recheck history (unaffected by Fiscal edits)
+  const calculateAuditAccuracy = (audit: AuditSession): number => calcAuditAccuracyShared(audit);
 
   // Calculate high-level stats for manager dashboard
   const finishedAudits = audits.filter(a => a.status === 'finalizado_ok' || a.status === 'finalizado_divergente');
@@ -951,12 +905,28 @@ export default function GestorDashboard({
   const okAuditsCount = finishedAudits.filter(a => a.status === 'finalizado_ok').length;
   const matchRate = totalAuditsCount > 0 ? (finishedAudits.reduce((sum, a) => sum + calculateAuditAccuracy(a), 0) / totalAuditsCount) : 100;
 
+  const resolveAuditConferenteUser = (a: AuditSession): User | undefined => {
+    const combinedUsers = [...(users || []), ...DEFAULT_USERS];
+    const confIdL = (a.conferenteId || '').trim().toLowerCase();
+    const confUserL = (a.conferenteUsername || '').trim().toLowerCase();
+    const checkerU = (a.checkerName || '').trim().toUpperCase();
+    return combinedUsers.find(u => {
+      const uIdL = (u.id || '').trim().toLowerCase();
+      const uUserL = (u.username || '').trim().toLowerCase();
+      const uNameU = (u.name || '').trim().toUpperCase();
+      return (
+        (confIdL && (uIdL === confIdL || uUserL === confIdL)) ||
+        (confUserL && (uUserL === confUserL || uIdL === confUserL)) ||
+        (checkerU && uNameU === checkerU)
+      );
+    });
+  };
+
   // Average physical audit duration in minutes
   const getAverageAuditDuration = () => {
     const auditsWithTime = finishedAudits.filter(a => {
-      if (!a.startTime || !a.endTime || !a.conferenteId) return false;
-      const userObj = users.find(u => u.id === a.conferenteId || u.username === a.conferenteId)
-        || DEFAULT_USERS.find(u => u.id === a.conferenteId || u.username === a.conferenteId);
+      if (!a.startTime || !a.endTime) return false;
+      const userObj = resolveAuditConferenteUser(a);
       return userObj?.role === 'conferente';
     });
     if (auditsWithTime.length === 0) return 0;
@@ -1853,26 +1823,19 @@ export default function GestorDashboard({
   }> = {};
 
   finishedAudits.forEach(audit => {
-    if (audit.conferenteId && audit.startTime && audit.endTime) {
-      const seconds = Math.max(0, Math.floor((new Date(audit.endTime).getTime() - new Date(audit.startTime).getTime()) / 1000));
-      
-      let confName = audit.conferenteId;
-      let confUsername = '';
-      
-      const userObj = users.find(u => u.id === audit.conferenteId || u.username === audit.conferenteId)
-        || DEFAULT_USERS.find(u => u.id === audit.conferenteId || u.username === audit.conferenteId);
-        
+    if (audit.startTime && audit.endTime) {
+      const userObj = resolveAuditConferenteUser(audit);
       if (!userObj || userObj.role !== 'conferente') {
         return;
       }
-      
-      confName = userObj.name;
-      confUsername = userObj.username;
-      
-      const key = audit.conferenteId;
+
+      const seconds = Math.max(0, Math.floor((new Date(audit.endTime).getTime() - new Date(audit.startTime).getTime()) / 1000));
+      const confName = userObj.name;
+      const confUsername = userObj.username;
+      const key = (userObj.username || userObj.id).toLowerCase();
       if (!confProductivity[key]) {
         confProductivity[key] = { 
-          id: key,
+          id: userObj.id,
           name: confName, 
           username: confUsername, 
           count: 0, 
@@ -1982,9 +1945,10 @@ export default function GestorDashboard({
 
       if (audit.items && audit.items.length > 0) {
         audit.items.forEach(it => {
-          conf.totalPhysicalItems += (it.physicalQty || 0);
+          const conferenteQty = getConferenteCountSnapshot(it).initial;
+          conf.totalPhysicalItems += conferenteQty;
           const targetQty = it.fiscalQty ?? it.expectedQty ?? 0;
-          const diff = (it.physicalQty || 0) - targetQty;
+          const diff = conferenteQty - targetQty;
           const cost = it.cost || (it as any).unitPrice || 45.0;
           if (diff < 0) {
             conf.totalMissingQty += Math.abs(diff);
