@@ -1041,6 +1041,9 @@ export default function App() {
     if (db.importedRoutes !== undefined && !isKeyLockedLocally('importedRoutes')) {
       if (Array.isArray(db.importedRoutes) && db.importedRoutes.length > 0) {
         hasReceivedRemoteRoutesRef.current = true;
+        if (db._explicitlyReset !== true && localStorage.getItem('logiroute_explicit_reset') === 'true') {
+          try { localStorage.removeItem('logiroute_explicit_reset'); } catch (e) {}
+        }
       }
       const remoteCleaned = cleanImportedRoutes(db.importedRoutes, activeAudits);
       importedRoutesRef.current = remoteCleaned;
@@ -1110,9 +1113,9 @@ export default function App() {
   }, []);
 
   // Reusable force sync handler (used at startup and manually via Liga/Sync actions)
-  const handleForceSyncServer = async () => {
+  const handleForceSyncServer = async (ignoreLocalResetFlag: boolean = false) => {
     try {
-      if (localStorage.getItem('logiroute_explicit_reset') === 'true') {
+      if (!ignoreLocalResetFlag && localStorage.getItem('logiroute_explicit_reset') === 'true') {
         return;
       }
       const res = await fetch('/api/db', { cache: 'no-store' });
@@ -1123,6 +1126,9 @@ export default function App() {
           const data = await res.json();
           if (data.success && data.db && data.db._explicitlyReset !== true) {
             serverDb = data.db;
+            if ((serverDb.importedRoutes?.length > 0 || serverDb.audits?.length > 0) && localStorage.getItem('logiroute_explicit_reset') === 'true') {
+              try { localStorage.removeItem('logiroute_explicit_reset'); } catch (e) {}
+            }
           }
         }
       }
@@ -1130,8 +1136,9 @@ export default function App() {
       const pendingQueued = readPendingSyncQueue();
       const hasQueued = Object.keys(pendingQueued).length > 0;
 
-      if (serverDb && Array.isArray(serverDb.audits) && serverDb.audits.length >= 10) {
+      if (serverDb && ((Array.isArray(serverDb.audits) && serverDb.audits.length >= 10) || (Array.isArray(serverDb.importedRoutes) && serverDb.importedRoutes.length > 0))) {
         const consolidated = hasQueued ? mergeIncrementalDbUpdate(serverDb, pendingQueued) : serverDb;
+        delete lastWriteByKeyRef.current['importedRoutes'];
         applyDirectDb(consolidated);
         if (hasQueued) {
           pushDatabaseToServer(pendingQueued);
@@ -1154,24 +1161,21 @@ export default function App() {
   // Fast targeted refresh for Conferente/Fiscal maps & conferences (pulls directly from Firestore or server)
   const handleRefreshMaps = async () => {
     try {
+      delete lastWriteByKeyRef.current['importedRoutes'];
+      delete lastWriteByKeyRef.current['audits'];
       if (isClientFirebaseActive() && !clientPermissionDenied) {
         const lastRoutesSync = getLastCollectionSyncTime('importedRoutes');
         if (lastRoutesSync === 0 || Date.now() - lastRoutesSync > 20000) {
           forceReconnect();
         }
         const partial = await fetchCollectionsFromFirestore(['importedRoutes', 'audits', 'returnForecasts', 'carregamentoProcesses']);
-        if (partial) {
-          // Unlock local debounce briefly so explicit manual refresh always applies remote truth
-          delete lastWriteByKeyRef.current['importedRoutes'];
-          delete lastWriteByKeyRef.current['audits'];
-          if (Array.isArray(partial.importedRoutes)) {
-            hasReceivedRemoteRoutesRef.current = true;
-          }
+        if (partial && Array.isArray(partial.importedRoutes) && partial.importedRoutes.length > 0) {
+          hasReceivedRemoteRoutesRef.current = true;
           applyDirectDb(partial);
           return;
         }
       }
-      await handleForceSyncServer();
+      await handleForceSyncServer(true);
     } catch (err) {
       console.warn('Error refreshing maps:', err);
     }
@@ -1203,6 +1207,12 @@ export default function App() {
   }, []);
 
   const userRoleForSync = currentUser?.role || '';
+  const syncProfileForFirestore = (
+    userRoleForSync === 'gestor' ||
+    userRoleForSync === 'auxiliar_logistica' ||
+    userRoleForSync === 'financeiro' ||
+    userRoleForSync === 'monitoramento'
+  ) ? 'full' : 'mobile';
 
   // 4a. Setup real-time database updates via Firestore Live Sync if active
   useEffect(() => {
@@ -1251,8 +1261,9 @@ export default function App() {
       }
       if (isClientFirebaseActive()) {
         console.log("[ClientFirebase] Inicializando sincronização em tempo real nativa com Firestore (Plano Blaze)...");
-        // Field mobile roles (conferente/empilhador) don't use auditLogs or heavy desktop-only collections
-        const skipCollections = (userRoleForSync === 'conferente' || userRoleForSync === 'empilhador')
+        // Field mobile roles (and unauthenticated pre-login state) skip heavy desktop-only collections
+        // so logging in as conferente/empilhador never tears down and rebuilds active listeners
+        const skipCollections = syncProfileForFirestore === 'mobile'
           ? ['auditLogs', 'controleSobras']
           : [];
         unsubscribe = subscribeToFirestore((db) => {
@@ -1346,27 +1357,105 @@ export default function App() {
         unsubscribe();
       }
     };
-  }, [clientPermissionDenied, userRoleForSync]);
+  }, [clientPermissionDenied, syncProfileForFirestore]);
 
-  // 4b. Setup global server events (DB switch countdowns, config changes, schedule rules) via SSE
+  // 4b. Setup global server events (DB switch countdowns, config changes, schedule rules & live DB fallback) via SSE
   useEffect(() => {
     let eventSource: EventSource | null = null;
     let reconnectTimeout: any = null;
+    let sseWatchdogInterval: any = null;
+    let pendingSseTimeout: any = null;
+    let pendingSseDb: Record<string, any> = {};
     let sseFailures = 0;
+    let lastSseMessageAt = Date.now();
+    let lastHiddenAt = 0;
+    let isDisposed = false;
+
+    const flushPendingSse = () => {
+      pendingSseTimeout = null;
+      const now = Date.now();
+      const readyPayload: Record<string, any> = {};
+      const stillLockedPayload: Record<string, any> = {};
+
+      Object.keys(pendingSseDb).forEach((key) => {
+        const lastKeyWrite = lastWriteByKeyRef.current[key] || 0;
+        if (now - lastKeyWrite < 1200) {
+          stillLockedPayload[key] = pendingSseDb[key];
+        } else {
+          readyPayload[key] = pendingSseDb[key];
+        }
+      });
+
+      pendingSseDb = stillLockedPayload;
+      if (Object.keys(readyPayload).length > 0) {
+        applyDirectDbRef.current(readyPayload);
+      }
+      if (Object.keys(pendingSseDb).length > 0) {
+        pendingSseTimeout = setTimeout(flushPendingSse, 600);
+      }
+    };
+
+    const enqueueSseDbUpdate = (incomingDb: Record<string, any>) => {
+      const now = Date.now();
+      const immediatePayload: Record<string, any> = {};
+      let hasDeferred = false;
+
+      Object.keys(incomingDb).forEach((key) => {
+        const lastKeyWrite = lastWriteByKeyRef.current[key] || 0;
+        if (now - lastKeyWrite < 1200) {
+          pendingSseDb[key] = incomingDb[key];
+          hasDeferred = true;
+        } else {
+          immediatePayload[key] = incomingDb[key];
+          delete pendingSseDb[key];
+        }
+      });
+
+      if (Object.keys(immediatePayload).length > 0) {
+        applyDirectDbRef.current(immediatePayload);
+      }
+      if (hasDeferred && !pendingSseTimeout) {
+        pendingSseTimeout = setTimeout(flushPendingSse, 1300);
+      }
+    };
+
+    const scheduleReconnect = (delayOverride?: number) => {
+      if (isDisposed) return;
+      if (reconnectTimeout) {
+        clearTimeout(reconnectTimeout);
+        reconnectTimeout = null;
+      }
+      const delayMs = delayOverride ?? Math.min(60000, 2000 * Math.pow(2, Math.min(sseFailures, 5)));
+      reconnectTimeout = setTimeout(() => {
+        reconnectTimeout = null;
+        connectSSE();
+      }, delayMs);
+    };
 
     const connectSSE = () => {
+      if (isDisposed) return;
+      if (eventSource) {
+        try { eventSource.close(); } catch (e) {}
+        eventSource = null;
+      }
       eventSource = new EventSource('/api/db/events');
 
       eventSource.onopen = () => {
         sseFailures = 0;
+        lastSseMessageAt = Date.now();
       };
 
       eventSource.onmessage = (event) => {
         sseFailures = 0;
+        lastSseMessageAt = Date.now();
         try {
           const data = JSON.parse(event.data);
           
           if (data) {
+            if (data.type === 'heartbeat') {
+              return;
+            }
+
             // Handle pending DB switch broadcast
             if (data.pendingDbSwitch !== undefined) {
               window.dispatchEvent(new CustomEvent('server_pending_switch_updated', { detail: data.pendingDbSwitch }));
@@ -1398,16 +1487,13 @@ export default function App() {
               }
 
               // When Client Firebase is actively syncing cleanly, let Firestore be the primary stream;
-              // if importedRoutes or audits listener specifically stalled (>20s), still accept fresh SSE updates for them.
+              // if importedRoutes or audits listener specifically stalled (>20s) or permission is denied,
+              // accept fresh SSE updates immediately (buffering only the specific key currently being written locally).
               const nowTs = Date.now();
               const fsActive = isClientFirebaseActive() && !clientPermissionDenied;
               const fsGlobalFresh = fsActive && getLastSuccessfulSyncTime() > 0 && nowTs - getLastSuccessfulSyncTime() < 20000;
               const fsRoutesFresh = fsActive && getLastCollectionSyncTime('importedRoutes') > 0 && nowTs - getLastCollectionSyncTime('importedRoutes') < 20000;
               const fsAuditsFresh = fsActive && getLastCollectionSyncTime('audits') > 0 && nowTs - getLastCollectionSyncTime('audits') < 20000;
-
-              if (Date.now() - lastWriteTime.current < 1500) {
-                return;
-              }
 
               if (fsGlobalFresh) {
                 const staleFallback: Record<string, any> = {};
@@ -1418,12 +1504,12 @@ export default function App() {
                   staleFallback.audits = db.audits;
                 }
                 if (Object.keys(staleFallback).length > 0) {
-                  applyDirectDb(staleFallback);
+                  enqueueSseDbUpdate(staleFallback);
                 }
                 return;
               }
 
-              applyDirectDb(db);
+              enqueueSseDbUpdate(db);
             }
           }
         } catch (err) {
@@ -1434,20 +1520,69 @@ export default function App() {
       eventSource.onerror = () => {
         sseFailures++;
         if (eventSource) {
-          eventSource.close();
+          try { eventSource.close(); } catch (e) {}
+          eventSource = null;
         }
-        const delayMs = Math.min(60000, 3000 * Math.pow(2, Math.min(sseFailures, 5)));
-        reconnectTimeout = setTimeout(() => {
-          connectSSE();
-        }, delayMs);
+        scheduleReconnect();
       };
     };
 
+    const handleVisibilityReconnect = () => {
+      if (document.visibilityState === 'hidden') {
+        lastHiddenAt = Date.now();
+        return;
+      }
+      if (document.visibilityState === 'visible') {
+        const hiddenMs = lastHiddenAt > 0 ? Date.now() - lastHiddenAt : 0;
+        const silentMs = Date.now() - lastSseMessageAt;
+        if (!eventSource || eventSource.readyState !== EventSource.OPEN || hiddenMs >= 5000 || silentMs >= 12000) {
+          sseFailures = 0;
+          connectSSE();
+          if (clientPermissionDenied || !isClientFirebaseActive()) {
+            handleForceSyncServer(true);
+          }
+        }
+      }
+    };
+
+    const handleOnlineReconnect = () => {
+      sseFailures = 0;
+      connectSSE();
+      if (clientPermissionDenied || !isClientFirebaseActive()) {
+        handleForceSyncServer(true);
+      }
+    };
+
+    sseWatchdogInterval = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+      const silentMs = Date.now() - lastSseMessageAt;
+      if (!eventSource || eventSource.readyState !== EventSource.OPEN || silentMs > 35000) {
+        console.warn('[SSE] Stream silencioso ou fechado no dispositivo móvel. Reconectando...');
+        sseFailures = 0;
+        connectSSE();
+        if (clientPermissionDenied || !isClientFirebaseActive()) {
+          handleForceSyncServer(true);
+        }
+      }
+    }, 15000);
+
+    document.addEventListener('visibilitychange', handleVisibilityReconnect);
+    window.addEventListener('online', handleOnlineReconnect);
     connectSSE();
 
     return () => {
+      isDisposed = true;
+      document.removeEventListener('visibilitychange', handleVisibilityReconnect);
+      window.removeEventListener('online', handleOnlineReconnect);
+      if (sseWatchdogInterval) {
+        clearInterval(sseWatchdogInterval);
+      }
+      if (pendingSseTimeout) {
+        clearTimeout(pendingSseTimeout);
+      }
       if (eventSource) {
-        eventSource.close();
+        try { eventSource.close(); } catch (e) {}
       }
       if (reconnectTimeout) {
         clearTimeout(reconnectTimeout);
@@ -1930,30 +2065,51 @@ export default function App() {
       {/* Database Schedule Countdown Warning Banner */}
       <DatabaseScheduleBanner currentUser={currentUser} />
 
-      {/* Permission Denied Operational Fallback Banner */}
-      {clientPermissionDenied && (currentUser?.role === 'gestor' || currentUser?.role === 'auxiliar_logistica') && (
-        <div className="bg-amber-500/10 border-b border-amber-500/30 text-amber-900 dark:text-amber-200 py-3 px-4" id="firestore_permission_warning_banner">
-          <div className="w-full px-2 sm:px-6 lg:px-8 flex flex-col md:flex-row items-start md:items-center justify-between gap-3">
+      {/* Permission Denied Operational Fallback Banner (visível para gestão, fiscal, conferente e empilhador) */}
+      {clientPermissionDenied && (
+        <div className="bg-amber-500/10 border-b border-amber-500/30 text-amber-900 dark:text-amber-200 py-2.5 px-4" id="firestore_permission_warning_banner">
+          <div className="w-full px-1 sm:px-6 lg:px-8 flex flex-col md:flex-row items-start md:items-center justify-between gap-2.5">
             <div className="flex items-start gap-2.5">
               <AlertCircle className="h-5 w-5 text-amber-600 shrink-0 mt-0.5" />
               <div>
-                <span className="font-bold block text-sm">
-                  Modo Servidor Local + Histórico Recuperado Ativo ({audits.length} auditorias • {importedRoutes.length} rotas)
-                </span>
-                <span className="text-xs text-slate-700 dark:text-slate-300">
-                  O Firestore da nuvem (<code>retorno-de-rota-pau-brasil</code> / <code>default</code>) retornou permissão bloqueada. Todos os registros anteriores e retroativos foram recuperados e carregados do servidor local enquanto as regras do Firebase Console não forem liberadas.
-                </span>
+                {(currentUser?.role === 'gestor' || currentUser?.role === 'auxiliar_logistica') ? (
+                  <>
+                    <span className="font-bold block text-sm">
+                      Modo Servidor Local + Histórico Recuperado Ativo ({audits.length} auditorias • {importedRoutes.length} rotas)
+                    </span>
+                    <span className="text-xs text-slate-700 dark:text-slate-300">
+                      O Firestore da nuvem (<code>retorno-de-rota-pau-brasil</code> / <code>default</code>) retornou permissão bloqueada. Todos os registros anteriores e retroativos foram carregados do servidor local enquanto as regras do Firebase Console não forem liberadas.
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <span className="font-bold block text-xs sm:text-sm">
+                      Sincronização em modo contingência ({importedRoutes.length} mapas disponíveis)
+                    </span>
+                    <span className="text-[11px] sm:text-xs text-slate-700 dark:text-slate-300">
+                      Conexão direta com a nuvem bloqueada por permissão. Usando o servidor local como fallback — toque em Atualizar Mapas se algum veículo não aparecer.
+                    </span>
+                  </>
+                )}
               </div>
             </div>
             <div className="flex items-center gap-2 shrink-0 self-end md:self-center">
               <button
+                type="button"
+                onClick={() => handleRefreshMaps()}
+                className="bg-white/90 hover:bg-white text-amber-900 text-xs font-semibold py-1.5 px-3 rounded-md border border-amber-500/30 transition-all flex items-center gap-1 cursor-pointer"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                Atualizar
+              </button>
+              <button
+                type="button"
                 onClick={() => {
                   window.location.reload();
                 }}
-                className="bg-white/80 hover:bg-white text-amber-900 text-xs font-semibold py-1.5 px-3 rounded-md border border-amber-500/30 transition-all flex items-center gap-1 cursor-pointer"
+                className="bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold py-1.5 px-3 rounded-md transition-all flex items-center gap-1 cursor-pointer"
               >
-                <RefreshCw className="h-3.5 w-3.5" />
-                Reconectar Nuvem
+                Reconectar
               </button>
             </div>
           </div>
@@ -2229,7 +2385,7 @@ export default function App() {
               blitzEntries={blitzEntries}
               zeroBreakDeclarations={zeroBreakDeclarations}
               onSaveLigaData={handleSaveLigaData}
-              onForceSync={handleForceSyncServer}
+              onForceSync={() => handleForceSyncServer(true)}
               onNavigateTab={(tab: string) => setActiveTab(tab)}
             />
           </div>

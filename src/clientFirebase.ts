@@ -372,17 +372,22 @@ function scheduleAutoRecovery(kind: 'permission' | 'quota') {
           window.dispatchEvent(new CustomEvent('firestore_request_reattach'));
         }
       } catch (probeErr: any) {
+        const errCode = String(probeErr?.code || '').toLowerCase();
         if (isPermissionError(probeErr)) {
           // Keep operating cleanly on Express /api/db fallback and schedule next probe
           scheduleAutoRecovery('permission');
-        } else {
-          // Error wasn't permission-denied (e.g. offline/404-like), allow reattach attempt
+        } else if (errCode === 'not-found') {
+          // Document doesn't exist, which means read permission is active
           hasClientPermissionError = false;
           permissionFallbackDispatched = false;
+          permissionRetryAttempts = 0;
           if (typeof window !== 'undefined') {
             window.dispatchEvent(new Event('client_firestore_permission_restored'));
             window.dispatchEvent(new CustomEvent('firestore_request_reattach'));
           }
+        } else {
+          // Transient offline/network error — keep retrying safely without thrashing listeners
+          scheduleAutoRecovery('permission');
         }
       }
     }, delay);
@@ -423,6 +428,12 @@ function markSyncSuccess() {
 // autenticar de novo.
 let authStateListenerAttached = false;
 let anonymousAuthUnsupported = false;
+let authAttemptPromise: Promise<void> | null = null;
+let initialAuthSettled = false;
+
+export function getHasClientPermissionError(): boolean {
+  return hasClientPermissionError;
+}
 
 function attachAuthStateListener() {
   if (authStateListenerAttached || typeof window === "undefined") return;
@@ -433,9 +444,11 @@ function attachAuthStateListener() {
       if (user) {
         isAuthenticated = true;
         isAuthenticating = false;
+        initialAuthSettled = true;
         clientAuthError = null;
         if (hasClientPermissionError) {
           hasClientPermissionError = false;
+          permissionFallbackDispatched = false;
           window.dispatchEvent(new Event('client_firestore_permission_restored'));
           window.dispatchEvent(new CustomEvent('firestore_request_reattach'));
         }
@@ -443,11 +456,14 @@ function attachAuthStateListener() {
         isAuthenticated = false;
         if (!anonymousAuthUnsupported) {
           triggerAnonymousAuth();
+        } else {
+          initialAuthSettled = true;
         }
       }
     });
   } catch (e) {
     authStateListenerAttached = false;
+    initialAuthSettled = true;
   }
 }
 
@@ -459,44 +475,73 @@ export function getFirebaseConnectionState(): 'connected' | 'connecting' | 'disc
   if (typeof window === "undefined" || (typeof navigator !== "undefined" && !navigator.onLine)) {
     return 'disconnected';
   }
+  if (hasClientPermissionError) return 'disconnected';
   const db = getClientFirestore();
   if (!db) return 'disconnected';
   return 'connected';
 }
 
-function triggerAnonymousAuth() {
+function triggerAnonymousAuth(): Promise<void> {
   attachAuthStateListener();
 
-  if (anonymousAuthUnsupported) return;
+  if (anonymousAuthUnsupported) {
+    initialAuthSettled = true;
+    return Promise.resolve();
+  }
+  if (authAttemptPromise) {
+    return authAttemptPromise;
+  }
   const now = Date.now();
-  if (now - lastAuthAttemptTime < AUTH_COOLDOWN_MS) return;
+  if (now - lastAuthAttemptTime < AUTH_COOLDOWN_MS) {
+    return Promise.resolve();
+  }
 
   try {
     const auth = getAuth();
     if (auth.currentUser) {
       isAuthenticated = true;
-      return;
+      initialAuthSettled = true;
+      return Promise.resolve();
     }
     lastAuthAttemptTime = now;
     isAuthenticating = true;
-    signInAnonymously(auth)
+    authAttemptPromise = signInAnonymously(auth)
       .then((userCredential) => {
         console.log("[ClientFirebase] Autenticação anônima realizada com sucesso:", userCredential.user.uid);
         isAuthenticated = true;
         isAuthenticating = false;
+        initialAuthSettled = true;
         clientAuthError = null;
       })
       .catch((err) => {
         const errCode = err.code || err.message || "unknown";
         clientAuthError = errCode;
         isAuthenticating = false;
+        initialAuthSettled = true;
         if (errCode === "auth/operation-not-allowed" || errCode === "auth/admin-restricted-operation") {
           anonymousAuthUnsupported = true;
         }
+      })
+      .finally(() => {
+        authAttemptPromise = null;
       });
+    return authAttemptPromise;
   } catch (e) {
     clientAuthError = "get_auth_failed";
+    initialAuthSettled = true;
+    return Promise.resolve();
   }
+}
+
+export async function ensureAuthReady(timeoutMs: number = 3500): Promise<void> {
+  if (typeof window === "undefined") return;
+  if (isAuthenticated || anonymousAuthUnsupported || initialAuthSettled) return;
+  const authPromise = triggerAnonymousAuth();
+  if (!authPromise) return;
+  await Promise.race([
+    authPromise,
+    new Promise<void>((resolve) => setTimeout(resolve, timeoutMs))
+  ]);
 }
 
 export function isClientFirebaseActive(): boolean {
@@ -1350,14 +1395,26 @@ export function subscribeToFirestore(
 
   activeAttachFn = attach;
 
-  TRACKED_COLLECTIONS.forEach((colName) => {
-    if (skipSet.has(colName)) return;
-    resetCollectionRetryState(colName);
-    attach(colName);
-  });
+  const startListeners = () => {
+    if (myGeneration !== reconnectGeneration || hasClientPermissionError) return;
+    TRACKED_COLLECTIONS.forEach((colName) => {
+      if (skipSet.has(colName)) return;
+      resetCollectionRetryState(colName);
+      attach(colName);
+    });
+    attachReattachRequestListener();
+    startConnectionWatchdog();
+  };
 
-  attachReattachRequestListener();
-  startConnectionWatchdog();
+  // Aguarda breve tentativa de autenticação anônima antes de abrir onSnapshot
+  // para evitar erros permission-denied imediatos caso as regras exijam request.auth != null
+  if (isAuthenticated || anonymousAuthUnsupported || initialAuthSettled) {
+    startListeners();
+  } else {
+    ensureAuthReady(3500).finally(() => {
+      startListeners();
+    });
+  }
 
   return () => {
     if (myGeneration === reconnectGeneration) {

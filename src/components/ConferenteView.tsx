@@ -1230,8 +1230,10 @@ export default function ConferenteView({
           localStorage.removeItem('conferente_active_session_id');
         }
       }
-      const activeForUser = audits.find(a => 
-        (a.status === 'em_aberto' || a.status === 'reconferencia') && 
+      const todayStr = getLocalDateStr();
+      const activeForUser = audits.find(a =>
+        (a.status === 'em_aberto' || a.status === 'reconferencia') &&
+        getAuditWorkDate(a) === todayStr &&
         doesAuditBelongToConferente(a, currentUser)
       );
       if (activeForUser) {
@@ -3526,8 +3528,10 @@ export default function ConferenteView({
       if (!isMatch) return false;
 
       if (routeDate) {
-        const aDate = a.arrivalDate || a.routeDate || a.endTime?.split('T')[0] || a.startTime?.split('T')[0];
-        if (aDate && aDate !== routeDate) return false;
+        const routeDateNorm = String(routeDate).slice(0, 10);
+        const rawADate = a.arrivalDate || a.routeDate || a.endTime || a.startTime || '';
+        const aDateNorm = String(rawADate).slice(0, 10);
+        if (routeDateNorm && (!aDateNorm || aDateNorm !== routeDateNorm)) return false;
       }
 
       const isFinished = a.status === 'finalizado_ok' || a.status === 'finalizado_divergente' || (a.status as string) === 'fechado' || (a as any).pdfDownloaded === true || (a as any).surplusFlowStatus === 'BAIXADO';
@@ -3606,8 +3610,10 @@ export default function ConferenteView({
       for (let i = 0; i < candidateAudits.length; i++) {
         const a = candidateAudits[i];
         if (route.routeDate) {
-          const aDate = a.arrivalDate || a.routeDate || a.endTime?.split('T')[0] || a.startTime?.split('T')[0];
-          if (aDate && aDate !== route.routeDate) continue;
+          const routeDateNorm = String(route.routeDate).slice(0, 10);
+          const rawADate = a.arrivalDate || a.routeDate || a.endTime || a.startTime || '';
+          const aDateNorm = String(rawADate).slice(0, 10);
+          if (routeDateNorm && (!aDateNorm || aDateNorm !== routeDateNorm)) continue;
         }
         if (!matchingAudit) matchingAudit = a;
         const isFinished = a.status === 'finalizado_ok' || a.status === 'finalizado_divergente' || (a.status as string) === 'fechado' || (a as any).pdfDownloaded === true || (a as any).surplusFlowStatus === 'BAIXADO';

@@ -550,7 +550,24 @@ async function startServer() {
       }
       currentDb = nextDb;
       saveDatabaseToFile();
-      broadcastSSEUpdate({ db: currentDb });
+      if (db._explicitlyReset === true) {
+        broadcastSSEUpdate({ db: currentDb });
+      } else {
+        const partialBroadcast: Record<string, any> = {};
+        Object.keys(db).forEach((k) => {
+          if (k === '_explicitlyReset' || k === '_deletedRouteIds' || k === '_deletedRouteKeys') return;
+          if (k === 'carregamentos' && currentDb.carregamentoProcesses !== undefined) {
+            partialBroadcast.carregamentoProcesses = currentDb.carregamentoProcesses;
+            return;
+          }
+          if (currentDb[k] !== undefined) {
+            partialBroadcast[k] = currentDb[k];
+          }
+        });
+        if (Object.keys(partialBroadcast).length > 0) {
+          broadcastSSEUpdate({ db: partialBroadcast, partial: true });
+        }
+      }
       res.json({ success: true, db: currentDb });
     } else {
       res.status(400).json({ success: false, error: 'Invalid db payload' });
@@ -601,10 +618,10 @@ async function startServer() {
     // Initial state push
     res.write(`data: ${JSON.stringify({ db: currentDb })}\n\n`);
 
-    // Heartbeat every 15s to keep connection open
+    // Heartbeat JSON every 15s so mobile clients can detect silently stalled EventSource streams
     const heartbeat = setInterval(() => {
       try {
-        res.write(': heartbeat\n\n');
+        res.write(`data: ${JSON.stringify({ type: 'heartbeat', ts: Date.now() })}\n\n`);
       } catch (e) {
         clearInterval(heartbeat);
         sseClients.delete(res);
