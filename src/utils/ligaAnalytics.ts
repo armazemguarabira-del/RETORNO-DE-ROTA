@@ -5,6 +5,7 @@ import {
   AuditSession,
   BlitzRefugoEntry,
   CarregamentoProcess,
+  FiveSEntry,
   ImportedRoute,
   SafetyReport,
   User,
@@ -201,11 +202,13 @@ function getBaseLoginStr(val?: string): string {
   return lower.includes('@') ? lower.split('@')[0] : lower;
 }
 
-export function buildUserIdentityAliases(userObj: User, allUsers: User[] = []): {
+export type UserIdentityAliases = {
   idsLower: Set<string>;
   usernamesLower: Set<string>;
   namesNorm: Set<string>;
-} {
+};
+
+export function buildUserIdentityAliases(userObj: User, allUsers: User[] = []): UserIdentityAliases {
   const idsLower = new Set<string>();
   const usernamesLower = new Set<string>();
   const namesNorm = new Set<string>();
@@ -213,11 +216,19 @@ export function buildUserIdentityAliases(userObj: User, allUsers: User[] = []): 
   const addUserKeys = (u?: Partial<User> | null) => {
     if (!u) return;
     const idL = String(u.id || '').trim().toLowerCase();
-    if (idL) idsLower.add(idL);
+    if (idL) {
+      idsLower.add(idL);
+      if (idL.startsWith('emp-')) idsLower.add(idL.slice(4));
+      if (idL.startsWith('usr_emp_')) idsLower.add(idL.slice(8));
+    }
     const unameBase = getBaseLoginStr(u.username);
     const unameFull = String(u.username || '').trim().toLowerCase();
     if (unameFull) usernamesLower.add(unameFull);
-    if (unameBase) usernamesLower.add(unameBase);
+    if (unameBase) {
+      usernamesLower.add(unameBase);
+      idsLower.add(`emp-${unameBase}`);
+      idsLower.add(`usr_emp_${unameBase}`);
+    }
     const nNorm = normalizeIdentityStr(u.name);
     if (nNorm) namesNorm.add(nNorm);
   };
@@ -249,10 +260,11 @@ export function buildUserIdentityAliases(userObj: User, allUsers: User[] = []): 
 export function doesUserRecordMatch(
   record: { userId?: string; username?: string; userName?: string },
   userObj: User,
-  allUsers: User[] = []
+  allUsers: User[] = [],
+  precomputedAliases?: UserIdentityAliases
 ): boolean {
   if (!userObj) return false;
-  const aliases = buildUserIdentityAliases(userObj, allUsers);
+  const aliases = precomputedAliases || buildUserIdentityAliases(userObj, allUsers);
   const rId = String(record.userId || '').trim().toLowerCase();
   const rUser = getBaseLoginStr(record.username);
   const rUserFull = String(record.username || '').trim().toLowerCase();
@@ -818,8 +830,10 @@ export function getLastNonPernoiteVehicleGoalSummary(params: {
 }
 
 // =====================================================================
-// EMPILHADOR DAILY METRICS (3 METAS / 5 PONTOS — SEM 5S)
+// EMPILHADOR DAILY METRICS (4 METAS / 5 PONTOS — COM 5S EMPILHADEIRA & PONTUAÇÃO ASSISTENTE)
 // =====================================================================
+export type EmpilhadorEvalStatus = 'pontuou' | 'nao_pontuou' | 'pendente';
+
 export interface EmpilhadorDailyMetrics {
   date: string;
   userRole: 'empilhador';
@@ -828,8 +842,15 @@ export interface EmpilhadorDailyMetrics {
   efdPoints: number;
   zeroBreaksPassed: boolean;
   zeroBreaksPoints: number;
+  zeroBreaksStatus: EmpilhadorEvalStatus;
+  fiveSPassed: boolean;
+  fiveSPoints: number;
+  fiveSStatus: EmpilhadorEvalStatus;
+  fiveSEntry?: FiveSEntry;
   safetyPassed: boolean;
   safetyPoints: number;
+  anomaliaStatus: EmpilhadorEvalStatus;
+  safetyReportEntry?: SafetyReport;
   safetyReportsCountToday: number;
   totalUserReports: number;
   totalPoints: number;
@@ -837,6 +858,9 @@ export interface EmpilhadorDailyMetrics {
   allGoalsMet: boolean;
   breakDecl?: ZeroBreakDeclaration;
   vehiclesCount: number;
+  nonPernoiteTotalCount: number;
+  nonPernoiteUnloadedCount: number;
+  pendingNonPernoiteCount: number;
   lateVehiclesCount: number;
 }
 
@@ -867,6 +891,150 @@ function normalizeCollabMatchName(val?: string): string {
     .replace(/[\u0300-\u036f]/g, '');
 }
 
+interface PreIndexedEfdRecord {
+  dateStr: string;
+  empilhadorNorm: string;
+  mapTokenUpper: string;
+  isPernoite: boolean;
+  isBefore22: boolean;
+}
+
+const PREINDEXED_EFD_160_BY_DATE: Map<string, PreIndexedEfdRecord[]> = (() => {
+  const byDate = new Map<string, PreIndexedEfdRecord[]>();
+  EFD_REAL_RECORDS_160.forEach(rec => {
+    const parsed = parseBrDateTimeToIsoDate(rec.arrivalTime || rec.departureTime);
+    if (!parsed.dateStr) return;
+    const item: PreIndexedEfdRecord = {
+      dateStr: parsed.dateStr,
+      empilhadorNorm: normalizeCollabMatchName(rec.empilhador),
+      mapTokenUpper: normalizeMapCode(rec.mapCode).toUpperCase(),
+      isPernoite: Boolean(rec.isPernoite),
+      isBefore22: Boolean(rec.isBefore22)
+    };
+    const arr = byDate.get(parsed.dateStr);
+    if (arr) arr.push(item);
+    else byDate.set(parsed.dateStr, [item]);
+  });
+  return byDate;
+})();
+
+const PREINDEXED_EFD_160_ALL: PreIndexedEfdRecord[] = Array.from(PREINDEXED_EFD_160_BY_DATE.values()).flat();
+
+export interface EmpilhadorAnalyticsIndex {
+  carregamentosByDate: Map<string, CarregamentoProcess[]>;
+  routesByDate: Map<string, ImportedRoute[]>;
+  auditsByDate: Map<string, AuditSession[]>;
+  zeroBreaksByDate: Map<string, ZeroBreakDeclaration[]>;
+  fiveSByDate: Map<string, FiveSEntry[]>;
+  safetyByDate: Map<string, SafetyReport[]>;
+  userAliasesCache: Map<string, UserIdentityAliases>;
+  allUsers: User[];
+}
+
+export function buildEmpilhadorAnalyticsIndex(params: {
+  carregamentos: CarregamentoProcess[];
+  importedRoutes: ImportedRoute[];
+  audits?: AuditSession[];
+  zeroBreakDeclarations: ZeroBreakDeclaration[];
+  fiveSEntries?: FiveSEntry[];
+  safetyReports: SafetyReport[];
+  allUsers?: User[];
+}): EmpilhadorAnalyticsIndex {
+  const {
+    carregamentos = [],
+    importedRoutes = [],
+    audits = [],
+    zeroBreakDeclarations = [],
+    fiveSEntries = [],
+    safetyReports = [],
+    allUsers = []
+  } = params;
+
+  const carregamentosByDate = new Map<string, CarregamentoProcess[]>();
+  const routesByDate = new Map<string, ImportedRoute[]>();
+  const auditsByDate = new Map<string, AuditSession[]>();
+  const zeroBreaksByDate = new Map<string, ZeroBreakDeclaration[]>();
+  const fiveSByDate = new Map<string, FiveSEntry[]>();
+  const safetyByDate = new Map<string, SafetyReport[]>();
+  const userAliasesCache = new Map<string, UserIdentityAliases>();
+
+  const pushToMap = <T>(map: Map<string, T[]>, key: string, val: T) => {
+    if (!key) return;
+    const list = map.get(key);
+    if (list) list.push(val);
+    else map.set(key, [val]);
+  };
+
+  for (const c of carregamentos) {
+    if (!c) continue;
+    const d =
+      c.createdAt?.substring(0, 10) ||
+      c.completedAt?.substring(0, 10) ||
+      c.unloadingStartTime?.substring(0, 10) ||
+      '';
+    pushToMap(carregamentosByDate, d, c);
+  }
+
+  for (const r of importedRoutes) {
+    if (!r) continue;
+    const d = getRouteOperationalDate(r) || r.unloadingEndTime?.substring(0, 10) || '';
+    pushToMap(routesByDate, d, r);
+  }
+
+  for (const a of audits) {
+    if (!a || a.isEstimated) continue;
+    const d = getAuditWorkDate(a);
+    pushToMap(auditsByDate, d, a);
+  }
+
+  for (const z of zeroBreakDeclarations) {
+    if (!z?.date) continue;
+    pushToMap(zeroBreaksByDate, z.date, z);
+  }
+
+  for (const f of fiveSEntries) {
+    if (!f?.date) continue;
+    pushToMap(fiveSByDate, f.date, f);
+  }
+
+  for (const s of safetyReports) {
+    if (!s?.date) continue;
+    pushToMap(safetyByDate, s.date, s);
+  }
+
+  return {
+    carregamentosByDate,
+    routesByDate,
+    auditsByDate,
+    zeroBreaksByDate,
+    fiveSByDate,
+    safetyByDate,
+    userAliasesCache,
+    allUsers
+  };
+}
+
+function getCachedUserAliases(
+  userObj: User,
+  allUsers: User[],
+  index?: EmpilhadorAnalyticsIndex
+): UserIdentityAliases {
+  if (!index) return buildUserIdentityAliases(userObj, allUsers);
+  const key = String(userObj.id || userObj.username || userObj.name || '');
+  let cached = index.userAliasesCache.get(key);
+  if (!cached) {
+    cached = buildUserIdentityAliases(userObj, index.allUsers.length > 0 ? index.allUsers : allUsers);
+    index.userAliasesCache.set(key, cached);
+  }
+  return cached;
+}
+
+function getNewestTimestampScore(ts?: string): number {
+  if (!ts) return 0;
+  const ms = Date.parse(ts);
+  return Number.isNaN(ms) ? 0 : ms;
+}
+
 export function calculateEmpilhadorDailyMetrics(
   dateStr: string,
   userObj: User,
@@ -874,121 +1042,247 @@ export function calculateEmpilhadorDailyMetrics(
   importedRoutes: ImportedRoute[],
   zeroBreakDeclarations: ZeroBreakDeclaration[],
   safetyReports: SafetyReport[],
-  allUsers: User[] = []
+  allUsers: User[] = [],
+  fiveSEntries: FiveSEntry[] = [],
+  audits: AuditSession[] = [],
+  index?: EmpilhadorAnalyticsIndex
 ): EmpilhadorDailyMetrics {
-  const aliases = buildUserIdentityAliases(userObj, allUsers);
+  const aliases = getCachedUserAliases(userObj, allUsers, index);
   const userNameNorm = normalizeCollabMatchName(userObj.name);
 
-  const dayCarregamentos = (carregamentos || []).filter(c => {
-    const cDate =
-      c.createdAt?.substring(0, 10) ||
-      c.completedAt?.substring(0, 10) ||
-      c.unloadingStartTime?.substring(0, 10);
-    const matchEmp = doesUserRecordMatch(
+  const dayAllCarregamentos = index
+    ? (index.carregamentosByDate.get(dateStr) || [])
+    : (carregamentos || []).filter(c => {
+        const cDate =
+          c.createdAt?.substring(0, 10) ||
+          c.completedAt?.substring(0, 10) ||
+          c.unloadingStartTime?.substring(0, 10);
+        return cDate === dateStr;
+      });
+
+  const dayAllRoutes = index
+    ? (index.routesByDate.get(dateStr) || [])
+    : (importedRoutes || []).filter(r => {
+        const rDate = getRouteOperationalDate(r) || r.unloadingEndTime?.substring(0, 10);
+        return rDate === dateStr;
+      });
+
+  const dayAllAudits = index
+    ? (index.auditsByDate.get(dateStr) || [])
+    : (audits || []).filter(a => !a.isEstimated && getAuditWorkDate(a) === dateStr);
+
+  // Live Depot Non-Pernoite Vehicles evaluation (all non-pernoite vehicles of dateStr)
+  type DepotVehicleSummary = {
+    isPernoite: boolean;
+    isUnloaded: boolean;
+    unloadingEndTime: string;
+    belongsToUser: boolean;
+  };
+  const depotVehicles = new Map<string, DepotVehicleSummary>();
+
+  const existingMapTokens = new Set<string>();
+
+  dayAllRoutes.forEach((r, idx) => {
+    const mapTok = normalizeMapCode(r.routeMap || '').toUpperCase();
+    if (mapTok) existingMapTokens.add(mapTok);
+    const key = mapTok || `PLATE_${(r.plate || '').trim().toUpperCase()}` || `R_${r.id || idx}`;
+    const isPer = Boolean(r.isPernoite) || r.descarregamentoStatus === 'PERNOITE';
+    const isUnl = r.descarregamentoStatus === 'DESCARREGADO' || Boolean(r.unloadingEndTime);
+    const belongs = doesUserRecordMatch({ userId: r.empilhadorId, userName: r.empilhadorName }, userObj, allUsers, aliases);
+    depotVehicles.set(key, {
+      isPernoite: isPer,
+      isUnloaded: isUnl,
+      unloadingEndTime: r.unloadingEndTime || '',
+      belongsToUser: belongs
+    });
+  });
+
+  dayAllCarregamentos.forEach((c, idx) => {
+    const mapTok = normalizeMapCode(c.routeMap || c.processNumber || '').toUpperCase();
+    if (mapTok) existingMapTokens.add(mapTok);
+    const plateTok = `PLATE_${(c.plate || '').trim().toUpperCase()}`;
+    const key = (mapTok && depotVehicles.has(mapTok))
+      ? mapTok
+      : (!mapTok && c.plate && depotVehicles.has(plateTok))
+        ? plateTok
+        : (mapTok || plateTok || `C_${c.id || idx}`);
+
+    const prev = depotVehicles.get(key);
+    const isPer = prev ? (prev.isPernoite || Boolean(c.isPernoite)) : Boolean(c.isPernoite);
+    const isUnl = Boolean(prev?.isUnloaded) || c.status === 'CONCLUIDO' || Boolean(c.unloadingEndTime || c.completedAt);
+    const endTime = c.unloadingEndTime || c.completedAt || prev?.unloadingEndTime || '';
+    const belongs = Boolean(prev?.belongsToUser) || doesUserRecordMatch(
       { userId: c.empilhadorId, userName: c.empilhadorName },
       userObj,
-      allUsers
+      allUsers,
+      aliases
     );
-    return cDate === dateStr && matchEmp;
+    depotVehicles.set(key, {
+      isPernoite: isPer,
+      isUnloaded: isUnl,
+      unloadingEndTime: endTime,
+      belongsToUser: belongs
+    });
   });
 
-  const dayRoutes = (importedRoutes || []).filter(r => {
-    const rDate = getRouteOperationalDate(r) || r.unloadingEndTime?.substring(0, 10);
-    const matchEmp = doesUserRecordMatch(
-      { userId: r.empilhadorId, userName: r.empilhadorName },
+  dayAllAudits.forEach(a => {
+    const mapTok = normalizeMapCode(a.routeMap || '').toUpperCase();
+    const plateTok = `PLATE_${(a.plate || '').trim().toUpperCase()}`;
+    const key = mapTok && depotVehicles.has(mapTok)
+      ? mapTok
+      : (a.plate && depotVehicles.has(plateTok) ? plateTok : '');
+    if (!key) return;
+    const prev = depotVehicles.get(key)!;
+    const isPer = prev.isPernoite || Boolean(a.isPernoite) || a.descarregamentoStatus === 'PERNOITE';
+    const isUnl = prev.isUnloaded || a.descarregamentoStatus === 'DESCARREGADO' || Boolean(a.unloadingEndTime);
+    const endTime = prev.unloadingEndTime || a.unloadingEndTime || '';
+    const belongs = prev.belongsToUser || doesUserRecordMatch(
+      { userId: a.empilhadorId, userName: a.empilhadorName },
       userObj,
-      allUsers
+      allUsers,
+      aliases
     );
-    return rDate === dateStr && matchEmp;
+    depotVehicles.set(key, { isPernoite: isPer, isUnloaded: isUnl, unloadingEndTime: endTime, belongsToUser: belongs });
   });
 
-  // Fallback/merge retroactive 160 EFD unloading records (avoiding duplicates against live carregamentos/routes)
-  const existingMapTokens = new Set<string>();
-  dayCarregamentos.forEach(c => {
-    const tok = normalizeMapCode(c.routeMap || c.processNumber || '').toUpperCase();
-    if (tok) existingMapTokens.add(tok);
-  });
-  dayRoutes.forEach(r => {
-    const tok = normalizeMapCode(r.routeMap || '').toUpperCase();
-    if (tok) existingMapTokens.add(tok);
-  });
-
-  const dayEfdRetro = EFD_REAL_RECORDS_160.filter(rec => {
-    const parsed = parseBrDateTimeToIsoDate(rec.arrivalTime || rec.departureTime);
-    if (parsed.dateStr !== dateStr) return false;
-    const recEmpNorm = normalizeCollabMatchName(rec.empilhador);
-    if (!userNameNorm || !recEmpNorm) return false;
+  // Historical fallback: pre-indexed EFD 160 records for dates without live routes/carregamentos
+  const dayEfdPool = PREINDEXED_EFD_160_BY_DATE.get(dateStr) || [];
+  const dayEfdRetro = dayEfdPool.filter(rec => {
+    if (!userNameNorm || !rec.empilhadorNorm) return false;
     const matchesUser =
-      aliases.namesNorm.has(recEmpNorm) ||
-      userNameNorm === recEmpNorm ||
-      userNameNorm.startsWith(recEmpNorm) ||
-      userNameNorm.includes(recEmpNorm);
+      aliases.namesNorm.has(rec.empilhadorNorm) ||
+      userNameNorm === rec.empilhadorNorm ||
+      userNameNorm.startsWith(rec.empilhadorNorm) ||
+      userNameNorm.includes(rec.empilhadorNorm);
     if (!matchesUser) return false;
-    const tok = normalizeMapCode(rec.mapCode).toUpperCase();
-    return !existingMapTokens.has(tok);
+    return !existingMapTokens.has(rec.mapTokenUpper);
   });
 
-  const baseCount = dayCarregamentos.length || dayRoutes.length;
-  const vehiclesCount = baseCount + dayEfdRetro.length;
+  let nonPernoiteTotalCount = 0;
+  let nonPernoiteUnloadedCount = 0;
+  let pendingNonPernoiteCount = 0;
   let lateVehiclesCount = 0;
+  let vehiclesCount = 0;
+  let hasUnloadingActivity = false;
 
-  dayCarregamentos.forEach(c => {
-    if (!c.isPernoite && c.unloadingEndTime) {
-      const timePart = getLocalHHMM(c.unloadingEndTime);
-      if (timePart > '22:00') lateVehiclesCount++;
-    }
-  });
-  if (dayCarregamentos.length === 0) {
-    dayRoutes.forEach(r => {
-      if (!r.isPernoite && r.unloadingEndTime) {
-        const timePart = getLocalHHMM(r.unloadingEndTime);
-        if (timePart > '22:00') lateVehiclesCount++;
+  const liveVehicles = Array.from(depotVehicles.values());
+  const liveNonPernoite = liveVehicles.filter(v => !v.isPernoite);
+
+  if (liveNonPernoite.length > 0) {
+    nonPernoiteTotalCount = liveNonPernoite.length;
+    liveNonPernoite.forEach(v => {
+      if (v.isUnloaded) {
+        nonPernoiteUnloadedCount++;
+        if (v.unloadingEndTime) {
+          const hhmm = getLocalHHMM(v.unloadingEndTime);
+          if (hhmm > '22:00') {
+            lateVehiclesCount++;
+          }
+        }
+      } else {
+        pendingNonPernoiteCount++;
       }
     });
+    vehiclesCount = nonPernoiteUnloadedCount;
+    hasUnloadingActivity = nonPernoiteUnloadedCount > 0;
+  } else if (dayEfdRetro.length > 0) {
+    const retroNonPernoite = dayEfdRetro.filter(r => !r.isPernoite);
+    nonPernoiteTotalCount = retroNonPernoite.length;
+    nonPernoiteUnloadedCount = retroNonPernoite.length;
+    pendingNonPernoiteCount = 0;
+    retroNonPernoite.forEach(rec => {
+      if (!rec.isBefore22) lateVehiclesCount++;
+    });
+    vehiclesCount = dayEfdRetro.length;
+    hasUnloadingActivity = dayEfdRetro.length > 0;
   }
-  dayEfdRetro.forEach(rec => {
-    if (!rec.isPernoite && !rec.isBefore22) {
-      lateVehiclesCount++;
-    }
-  });
 
-  const efdPassed = vehiclesCount > 0 && lateVehiclesCount === 0;
-  const breakDecl = (zeroBreakDeclarations || []).find(
-    z => z.date === dateStr && doesUserRecordMatch({ userId: z.userId, userName: z.userName }, userObj, allUsers)
-  );
-  const zeroBreaksPassed = breakDecl ? !breakDecl.hasBreak : false;
-  const dayReports = (safetyReports || []).filter(
-    s => s.date === dateStr && doesUserRecordMatch({ userId: s.userId, userName: s.userName }, userObj, allUsers)
-  );
-  const safetyPassed = dayReports.length >= 1;
+  // EFD Rule: If ALL non-pernoite vehicles of the day were unloaded strictly <= 22:00 (0 pending, 0 late), award +2 pts
+  const efdPassed =
+    nonPernoiteTotalCount > 0 &&
+    nonPernoiteUnloadedCount === nonPernoiteTotalCount &&
+    lateVehiclesCount === 0;
+
+  // Pillar 2: Quebra por Movimentação (1 pt) — scored by Assistente de Armazém or operator declaration
+  const dayBreaks = (index ? (index.zeroBreaksByDate.get(dateStr) || []) : (zeroBreakDeclarations || []))
+    .filter(z => z.date === dateStr && doesUserRecordMatch({ userId: z.userId, userName: z.userName }, userObj, allUsers, aliases))
+    .sort((a, b) => getNewestTimestampScore(b.updatedAt || b.declaredAt) - getNewestTimestampScore(a.updatedAt || a.declaredAt));
+  const breakDecl = dayBreaks[0];
+  const zeroBreaksStatus: EmpilhadorEvalStatus = !breakDecl
+    ? 'pendente'
+    : breakDecl.hasBreak
+      ? 'nao_pontuou'
+      : 'pontuou';
+  const zeroBreaksPassed = zeroBreaksStatus === 'pontuou';
+
+  // Pillar 3: 5S Empilhadeira (1 pt) — scored by Assistente de Armazém (or operator 5S entry)
+  const dayFiveS = (index ? (index.fiveSByDate.get(dateStr) || []) : (fiveSEntries || []))
+    .filter(f => f.date === dateStr && doesUserRecordMatch({ userId: f.userId, userName: f.userName }, userObj, allUsers, aliases))
+    .sort((a, b) => getNewestTimestampScore(b.updatedAt || b.createdAt) - getNewestTimestampScore(a.updatedAt || a.createdAt));
+  const fiveSEntry = dayFiveS[0];
+  const fiveSStatus: EmpilhadorEvalStatus = !fiveSEntry
+    ? 'pendente'
+    : fiveSEntry.passed === false
+      ? 'nao_pontuou'
+      : 'pontuou';
+  const fiveSPassed = fiveSStatus === 'pontuou';
+
+  // Pillar 4: Relato de Anomalia (1 pt) — scored by Assistente de Armazém or photo report
+  const dayReports = (index ? (index.safetyByDate.get(dateStr) || []) : (safetyReports || []))
+    .filter(s => s.date === dateStr && doesUserRecordMatch({ userId: s.userId, userName: s.userName }, userObj, allUsers, aliases))
+    .sort((a, b) => getNewestTimestampScore(b.updatedAt || b.createdAt) - getNewestTimestampScore(a.updatedAt || a.createdAt));
+  const safetyReportEntry = dayReports[0];
+  const anomaliaStatus: EmpilhadorEvalStatus = !safetyReportEntry
+    ? 'pendente'
+    : safetyReportEntry.passed === false
+      ? 'nao_pontuou'
+      : 'pontuou';
+  const safetyPassed = anomaliaStatus === 'pontuou';
+  const safetyReportsCountToday = dayReports.filter(r => r.passed !== false).length;
+
   const totalUserReports = (safetyReports || []).filter(
-    s => doesUserRecordMatch({ userId: s.userId, userName: s.userName }, userObj, allUsers)
+    s => s.passed !== false && doesUserRecordMatch({ userId: s.userId, userName: s.userName }, userObj, allUsers, aliases)
   ).length;
 
-  let points = 0;
-  if (efdPassed) points += 2;
-  if (zeroBreaksPassed) points += 2;
-  if (safetyPassed) points += 1;
+  const efdPoints = efdPassed ? 2 : 0;
+  const zeroBreaksPoints = zeroBreaksPassed ? 1 : 0;
+  const fiveSPoints = fiveSPassed ? 1 : 0;
+  const safetyPoints = safetyPassed ? 1 : 0;
+  const points = efdPoints + zeroBreaksPoints + fiveSPoints + safetyPoints;
 
-  const hasOperationalActivity = vehiclesCount > 0 || Boolean(breakDecl) || dayReports.length > 0;
+  const hasOperationalActivity =
+    hasUnloadingActivity ||
+    Boolean(breakDecl) ||
+    Boolean(fiveSEntry) ||
+    Boolean(safetyReportEntry);
 
   return {
     date: dateStr,
     userRole: 'empilhador',
     hasOperationalActivity,
     efdPassed,
-    efdPoints: efdPassed ? 2 : 0,
+    efdPoints,
     zeroBreaksPassed,
-    zeroBreaksPoints: zeroBreaksPassed ? 2 : 0,
+    zeroBreaksPoints,
+    zeroBreaksStatus,
+    fiveSPassed,
+    fiveSPoints,
+    fiveSStatus,
+    fiveSEntry,
     safetyPassed,
-    safetyPoints: safetyPassed ? 1 : 0,
-    safetyReportsCountToday: dayReports.length,
+    safetyPoints,
+    anomaliaStatus,
+    safetyReportEntry,
+    safetyReportsCountToday,
     totalUserReports,
     totalPoints: points,
     maxPoints: 5,
-    allGoalsMet: points === 5,
+    allGoalsMet: hasOperationalActivity && points === 5,
     breakDecl,
     vehiclesCount,
+    nonPernoiteTotalCount,
+    nonPernoiteUnloadedCount,
+    pendingNonPernoiteCount,
     lateVehiclesCount
   };
 }
@@ -1204,9 +1498,24 @@ export function getEmpilhadorDayDiagnostics(params: {
   importedRoutes: ImportedRoute[];
   zeroBreakDeclarations: ZeroBreakDeclaration[];
   safetyReports: SafetyReport[];
+  fiveSEntries?: FiveSEntry[];
+  audits?: AuditSession[];
   allUsers?: User[];
+  index?: EmpilhadorAnalyticsIndex;
 }): EmpilhadorDayDiagnostics {
-  const { dateStr, userObj, carregamentos, importedRoutes, zeroBreakDeclarations, safetyReports, allUsers = [] } = params;
+  const {
+    dateStr,
+    userObj,
+    carregamentos,
+    importedRoutes,
+    zeroBreakDeclarations,
+    safetyReports,
+    fiveSEntries = [],
+    audits = [],
+    allUsers = [],
+    index
+  } = params;
+
   const metrics = calculateEmpilhadorDailyMetrics(
     dateStr,
     userObj,
@@ -1214,74 +1523,128 @@ export function getEmpilhadorDayDiagnostics(params: {
     importedRoutes,
     zeroBreakDeclarations,
     safetyReports,
-    allUsers
+    allUsers,
+    fiveSEntries,
+    audits,
+    index
   );
 
   const pendingItems: string[] = [];
   if (!metrics.hasOperationalActivity) {
-    pendingItems.push('Nenhuma atividade operacional (descarregamento, declaração de quebras ou relato) registrada nesta data.');
+    pendingItems.push('Nenhuma movimentação de descarga ou avaliação pela Assistente registrada nesta data.');
   } else {
     if (!metrics.efdPassed) {
-      if (metrics.vehiclesCount === 0) {
-        pendingItems.push('EFD até 22:00: nenhum descarregamento vinculado a este operador na data (+2 pts pendentes).');
-      } else {
-        pendingItems.push(`EFD até 22:00: ${metrics.lateVehiclesCount} veículo(s) finalizado(s) após 22:00 (+2 pts perdidos).`);
+      if (metrics.nonPernoiteTotalCount === 0) {
+        pendingItems.push('EFD até 22:00: nenhum veículo não-pernoite descarregado na data (+2 pts pendentes).');
+      } else if (metrics.pendingNonPernoiteCount > 0) {
+        pendingItems.push(
+          `EFD até 22:00: falta descarregar ${metrics.pendingNonPernoiteCount} veículo(s) não-pernoite até 22:00 (${metrics.nonPernoiteUnloadedCount}/${metrics.nonPernoiteTotalCount} concluído(s)) (+2 pts pendentes).`
+        );
+      } else if (metrics.lateVehiclesCount > 0) {
+        pendingItems.push(`EFD até 22:00: ${metrics.lateVehiclesCount} veículo(s) não-pernoite descarregado(s) após 22:00 (+2 pts perdidos).`);
       }
     }
     if (!metrics.zeroBreaksPassed) {
-      if (!metrics.breakDecl) {
-        pendingItems.push('Zero Quebras: confirmar declaração "Não Houve Quebras" do turno (+2 pts pendentes).');
+      if (metrics.zeroBreaksStatus === 'pendente') {
+        pendingItems.push('Quebra por Movimentação: aguardando apontamento da Assistente de Armazém (+1 pt pendente).');
       } else {
-        pendingItems.push('Zero Quebras: houve registro de quebra na movimentação neste dia (+2 pts perdidos).');
+        pendingItems.push('Quebra por Movimentação: marcado como Não Pontuou / Houve Quebra pela Assistente (+1 pt perdido).');
+      }
+    }
+    if (!metrics.fiveSPassed) {
+      if (metrics.fiveSStatus === 'pendente') {
+        pendingItems.push('5S Empilhadeira: aguardando avaliação da Assistente de Armazém (+1 pt pendente).');
+      } else {
+        pendingItems.push('5S Empilhadeira: marcado como Não Pontuou pela Assistente (+1 pt perdido).');
       }
     }
     if (!metrics.safetyPassed) {
-      pendingItems.push('Segurança / Anomalia: registrar ao menos 1 relato com foto na data (+1 pt pendente).');
+      if (metrics.anomaliaStatus === 'pendente') {
+        pendingItems.push('Relato de Anomalia: aguardando avaliação da Assistente ou envio com foto (+1 pt pendente).');
+      } else {
+        pendingItems.push('Relato de Anomalia: marcado como Não Pontuou pela Assistente (+1 pt perdido).');
+      }
     }
   }
 
   const goalBreakdown: DayGoalGapItem[] = [
     {
       key: 'efd',
-      label: 'EFD Descarregamento (≤ 22h)',
+      label: 'EFD Não-Pernoite (≤ 22h)',
       points: metrics.efdPoints,
       maxPoints: 2,
       passed: metrics.efdPassed,
-      currentText: metrics.vehiclesCount > 0 ? `${metrics.vehiclesCount} veículo(s)` : '0 veículos',
+      currentText: metrics.nonPernoiteTotalCount > 0
+        ? `${metrics.nonPernoiteUnloadedCount}/${metrics.nonPernoiteTotalCount} não-pernoite`
+        : `${metrics.vehiclesCount} veículo(s)`,
       targetText: '100% ≤ 22:00',
       gapText: metrics.efdPassed
         ? 'Meta atingida (+2 pts)'
         : metrics.lateVehiclesCount > 0
-          ? `${metrics.lateVehiclesCount} veículo(s) após 22:00`
-          : 'Aguardando descarregamento'
+          ? `${metrics.lateVehiclesCount} após 22:00`
+          : metrics.pendingNonPernoiteCount > 0
+            ? `Falta ${metrics.pendingNonPernoiteCount} não-pernoite`
+            : 'Aguardando descarregamento'
     },
     {
       key: 'zeroBreaks',
-      label: '0 Quebras por Movimentação',
+      label: 'Quebra por Movimentação',
       points: metrics.zeroBreaksPoints,
-      maxPoints: 2,
+      maxPoints: 1,
       passed: metrics.zeroBreaksPassed,
-      currentText: metrics.breakDecl
-        ? metrics.breakDecl.hasBreak
-          ? 'Com quebra'
-          : 'Zero quebras'
-        : 'Não declarado',
+      currentText:
+        metrics.zeroBreaksStatus === 'pontuou'
+          ? 'Pontuou (0 Quebras)'
+          : metrics.zeroBreaksStatus === 'nao_pontuou'
+            ? 'Não Pontuou'
+            : 'Pendente Assistente',
       targetText: '0 Avarias',
-      gapText: metrics.zeroBreaksPassed
-        ? 'Meta atingida (+2 pts)'
-        : metrics.breakDecl?.hasBreak
-          ? 'Quebra registrada no turno'
-          : 'Falta declarar no painel'
+      gapText:
+        metrics.zeroBreaksStatus === 'pontuou'
+          ? 'Meta atingida (+1 pt)'
+          : metrics.zeroBreaksStatus === 'nao_pontuou'
+            ? 'Houve quebra apontada'
+            : 'Aguardando Assistente'
+    },
+    {
+      key: 'fiveS',
+      label: '5S Empilhadeira',
+      points: metrics.fiveSPoints,
+      maxPoints: 1,
+      passed: metrics.fiveSPassed,
+      currentText:
+        metrics.fiveSStatus === 'pontuou'
+          ? 'Pontuou'
+          : metrics.fiveSStatus === 'nao_pontuou'
+            ? 'Não Pontuou'
+            : 'Pendente Assistente',
+      targetText: 'Checklist 5S OK',
+      gapText:
+        metrics.fiveSStatus === 'pontuou'
+          ? 'Meta atingida (+1 pt)'
+          : metrics.fiveSStatus === 'nao_pontuou'
+            ? 'Não pontuou no 5S'
+            : 'Aguardando Assistente'
     },
     {
       key: 'safety',
-      label: 'Relato Segurança / Anomalia',
+      label: 'Relato de Anomalia',
       points: metrics.safetyPoints,
       maxPoints: 1,
       passed: metrics.safetyPassed,
-      currentText: `${metrics.safetyReportsCountToday} relato(s)`,
-      targetText: '≥ 1 relato com foto',
-      gapText: metrics.safetyPassed ? 'Meta atingida (+1 pt)' : 'Falta 1 relato com foto'
+      currentText:
+        metrics.anomaliaStatus === 'pontuou'
+          ? 'Pontuou'
+          : metrics.anomaliaStatus === 'nao_pontuou'
+            ? 'Não Pontuou'
+            : 'Pendente Assistente',
+      targetText: 'Avaliado OK / Relato',
+      gapText:
+        metrics.anomaliaStatus === 'pontuou'
+          ? 'Meta atingida (+1 pt)'
+          : metrics.anomaliaStatus === 'nao_pontuou'
+            ? 'Não pontuou na anomalia'
+            : 'Aguardando Assistente'
     }
   ];
 
@@ -1310,6 +1673,7 @@ export interface AnnualMonthSummary {
   pillar1PassedDays: number;
   pillar2PassedDays: number;
   pillar3PassedDays: number;
+  pillar4PassedDays?: number;
   avgAccuracy: number | null;
   avgDurationMinutes: number | null;
   auditsCount: number;
@@ -1329,8 +1693,10 @@ export function calculateAnnualLigaOverview(params: {
   safetyReports: SafetyReport[];
   blitzEntries: BlitzRefugoEntry[];
   zeroBreakDeclarations: ZeroBreakDeclaration[];
+  fiveSEntries?: FiveSEntry[];
   todayStr?: string;
   allUsers?: User[];
+  empilhadorIndex?: EmpilhadorAnalyticsIndex;
 }): AnnualMonthSummary[] {
   const {
     year,
@@ -1342,12 +1708,28 @@ export function calculateAnnualLigaOverview(params: {
     safetyReports,
     blitzEntries,
     zeroBreakDeclarations,
+    fiveSEntries = [],
     todayStr = getLocalDateStr(),
-    allUsers = []
+    allUsers = [],
+    empilhadorIndex
   } = params;
 
   const yearStr = String(year);
   const currentMonthKey = todayStr.substring(0, 7);
+
+  const activeEmpIndex =
+    roleMode === 'empilhador'
+      ? (empilhadorIndex ||
+          buildEmpilhadorAnalyticsIndex({
+            carregamentos,
+            importedRoutes,
+            audits,
+            zeroBreakDeclarations,
+            fiveSEntries,
+            safetyReports,
+            allUsers
+          }))
+      : undefined;
 
   const months: AnnualMonthSummary[] = [];
 
@@ -1373,6 +1755,7 @@ export function calculateAnnualLigaOverview(params: {
         pillar1PassedDays: 0,
         pillar2PassedDays: 0,
         pillar3PassedDays: 0,
+        pillar4PassedDays: 0,
         avgAccuracy: null,
         avgDurationMinutes: null,
         auditsCount: 0,
@@ -1389,6 +1772,7 @@ export function calculateAnnualLigaOverview(params: {
     let pillar1PassedDays = 0;
     let pillar2PassedDays = 0;
     let pillar3PassedDays = 0;
+    let pillar4PassedDays = 0;
 
     let accRateSum = 0;
     let accDays = 0;
@@ -1410,7 +1794,10 @@ export function calculateAnnualLigaOverview(params: {
           importedRoutes,
           zeroBreakDeclarations,
           safetyReports,
-          allUsers
+          allUsers,
+          fiveSEntries,
+          audits,
+          activeEmpIndex
         );
         if (em.hasOperationalActivity) {
           operationalDays++;
@@ -1418,7 +1805,8 @@ export function calculateAnnualLigaOverview(params: {
           if (em.allGoalsMet) daysWithFullGoal++;
           if (em.efdPassed) pillar1PassedDays++;
           if (em.zeroBreaksPassed) pillar2PassedDays++;
-          if (em.safetyPassed) pillar3PassedDays++;
+          if (em.fiveSPassed) pillar3PassedDays++;
+          if (em.safetyPassed) pillar4PassedDays++;
           vehiclesCount += em.vehiclesCount;
           safetyReportsCount += em.safetyReportsCountToday;
         }
@@ -1471,6 +1859,7 @@ export function calculateAnnualLigaOverview(params: {
       pillar1PassedDays,
       pillar2PassedDays,
       pillar3PassedDays,
+      pillar4PassedDays,
       avgAccuracy: accDays > 0 ? Number((accRateSum / accDays).toFixed(1)) : null,
       avgDurationMinutes: durDays > 0 ? Number((durSum / durDays).toFixed(1)) : null,
       auditsCount,
@@ -1499,6 +1888,7 @@ export function findUserActivityOverview(params: {
   blitzEntries: BlitzRefugoEntry[];
   safetyReports: SafetyReport[];
   zeroBreakDeclarations: ZeroBreakDeclaration[];
+  fiveSEntries?: FiveSEntry[];
   allUsers?: User[];
 }): UserActivityOverview {
   const {
@@ -1510,6 +1900,7 @@ export function findUserActivityOverview(params: {
     blitzEntries,
     safetyReports,
     zeroBreakDeclarations,
+    fiveSEntries = [],
     allUsers = []
   } = params;
 
@@ -1531,34 +1922,44 @@ export function findUserActivityOverview(params: {
       if (/^\d{4}-\d{2}-\d{2}$/.test(b.date || '')) datesSet.add(b.date);
     });
   } else {
+    const aliases = buildUserIdentityAliases(userObj, allUsers);
+    const uNorm = normalizeCollabMatchName(userObj.name);
+
     (carregamentos || []).forEach(c => {
-      if (!doesUserRecordMatch({ userId: c.empilhadorId, userName: c.empilhadorName }, userObj, allUsers)) return;
+      if (!doesUserRecordMatch({ userId: c.empilhadorId, userName: c.empilhadorName }, userObj, allUsers, aliases)) return;
       totalRecordsCount++;
       const d = (c.createdAt || c.completedAt || c.unloadingStartTime || '').substring(0, 10);
       if (/^\d{4}-\d{2}-\d{2}$/.test(d)) datesSet.add(d);
     });
     (importedRoutes || []).forEach(r => {
-      if (!doesUserRecordMatch({ userId: r.empilhadorId, userName: r.empilhadorName }, userObj, allUsers)) return;
-      const d = getRouteOperationalDate(r) || (r.unloadingEndTime || '').substring(0, 10);
-      if (/^\d{4}-\d{2}-\d{2}$/.test(d)) datesSet.add(d);
+      if (r.descarregamentoStatus === 'DESCARREGADO' || Boolean(r.unloadingEndTime)) {
+        const d = getRouteOperationalDate(r) || (r.unloadingEndTime || '').substring(0, 10);
+        if (/^\d{4}-\d{2}-\d{2}$/.test(d)) datesSet.add(d);
+      } else if (doesUserRecordMatch({ userId: r.empilhadorId, userName: r.empilhadorName }, userObj, allUsers, aliases)) {
+        const d = getRouteOperationalDate(r) || (r.unloadingEndTime || '').substring(0, 10);
+        if (/^\d{4}-\d{2}-\d{2}$/.test(d)) datesSet.add(d);
+      }
     });
-    const aliases = buildUserIdentityAliases(userObj, allUsers);
-    const uNorm = normalizeCollabMatchName(userObj.name);
-    EFD_REAL_RECORDS_160.forEach(rec => {
-      const recEmpNorm = normalizeCollabMatchName(rec.empilhador);
+    PREINDEXED_EFD_160_ALL.forEach(rec => {
+      const recEmpNorm = rec.empilhadorNorm;
       const matches = uNorm && recEmpNorm && (aliases.namesNorm.has(recEmpNorm) || uNorm === recEmpNorm || uNorm.startsWith(recEmpNorm) || uNorm.includes(recEmpNorm));
       if (!matches) return;
-      const parsed = parseBrDateTimeToIsoDate(rec.arrivalTime || rec.departureTime);
-      if (/^\d{4}-\d{2}-\d{2}$/.test(parsed.dateStr)) datesSet.add(parsed.dateStr);
+      if (/^\d{4}-\d{2}-\d{2}$/.test(rec.dateStr)) datesSet.add(rec.dateStr);
     });
     (safetyReports || []).forEach(s => {
-      if (doesUserRecordMatch({ userId: s.userId, userName: s.userName }, userObj, allUsers)) {
+      if (doesUserRecordMatch({ userId: s.userId, userName: s.userName }, userObj, allUsers, aliases)) {
         totalRecordsCount++;
         if (/^\d{4}-\d{2}-\d{2}$/.test(s.date || '')) datesSet.add(s.date);
       }
     });
+    (fiveSEntries || []).forEach(f => {
+      if (doesUserRecordMatch({ userId: f.userId, userName: f.userName }, userObj, allUsers, aliases)) {
+        totalRecordsCount++;
+        if (/^\d{4}-\d{2}-\d{2}$/.test(f.date || '')) datesSet.add(f.date);
+      }
+    });
     (zeroBreakDeclarations || []).forEach(z => {
-      if (doesUserRecordMatch({ userId: z.userId, userName: z.userName }, userObj, allUsers)) {
+      if (doesUserRecordMatch({ userId: z.userId, userName: z.userName }, userObj, allUsers, aliases)) {
         totalRecordsCount++;
         if (/^\d{4}-\d{2}-\d{2}$/.test(z.date || '')) datesSet.add(z.date);
       }

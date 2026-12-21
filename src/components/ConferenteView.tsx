@@ -175,6 +175,7 @@ interface ConferenteViewProps {
   onSaveEmpilhadores?: (empilhadores: Empilhador[]) => void;
   blitzEntries?: BlitzRefugoEntry[];
   onNavigateTab?: (tab: string) => void;
+  onRefreshMaps?: () => Promise<void>;
 }
 
 const ensureNormalizedSessionAssets = (
@@ -283,7 +284,8 @@ export default function ConferenteView({
   empilhadores = [],
   onSaveEmpilhadores,
   blitzEntries = [],
-  onNavigateTab
+  onNavigateTab,
+  onRefreshMaps
 }: ConferenteViewProps) {
   const registeredMotoristas = useMemo(
     () => (drivers || []).filter(d => d.role === 'MOTORISTA' && isOfficiallyRegisteredDriver(d)),
@@ -310,6 +312,16 @@ export default function ConferenteView({
   const [inlineAssignDriverId, setInlineAssignDriverId] = useState('');
   const [inlineAssignHelperId, setInlineAssignHelperId] = useState('');
   const [isFinishingAudit, setIsFinishingAudit] = useState(false);
+  const [isRefreshingMaps, setIsRefreshingMaps] = useState(false);
+  const handleRefreshMapsClick = async () => {
+    if (!onRefreshMaps || isRefreshingMaps) return;
+    setIsRefreshingMaps(true);
+    try {
+      await onRefreshMaps();
+    } finally {
+      setIsRefreshingMaps(false);
+    }
+  };
   const isMobileViewport = useIsMobileViewport();
 
   const auditsRef = useRef<AuditSession[]>(audits);
@@ -4452,24 +4464,55 @@ export default function ConferenteView({
               </div>
 
               {/* Mapas Importados e Reabertos Quick Fill Panel */}
-              {openRoutesList.length > 0 && (
-                <div className="mb-5 bg-slate-50 border border-slate-200 rounded-xl p-3.5 space-y-2">
-                  <div className="flex flex-col gap-1">
-                    <div className="flex justify-between items-center">
-                      <span className="text-[10px] font-bold text-slate-600 uppercase tracking-wider flex items-center space-x-1.5 font-mono">
-                        <span className="h-2 w-2 rounded-full bg-amber-500 animate-pulse" />
-                        <span>Veículos com Mapas em Aberto</span>
-                      </span>
+              <div className="mb-5 bg-slate-50 border border-slate-200 rounded-xl p-3.5 space-y-2">
+                <div className="flex flex-col gap-1">
+                  <div className="flex justify-between items-center gap-2">
+                    <span className="text-[10px] font-bold text-slate-600 uppercase tracking-wider flex items-center space-x-1.5 font-mono">
+                      <span className={`h-2 w-2 rounded-full ${openRoutesList.length > 0 ? 'bg-amber-500 animate-pulse' : 'bg-slate-300'}`} />
+                      <span>Veículos com Mapas em Aberto</span>
+                    </span>
+                    <div className="flex items-center gap-2 shrink-0">
                       <span className="text-[10px] text-slate-500 font-semibold font-mono">
                         {openRoutesList.length} abertos
                       </span>
+                      {onRefreshMaps && (
+                        <button
+                          type="button"
+                          onClick={handleRefreshMapsClick}
+                          disabled={isRefreshingMaps}
+                          className="inline-flex items-center gap-1 text-[10px] font-bold text-slate-700 hover:text-amber-700 bg-white hover:bg-amber-50 border border-slate-200 hover:border-amber-300 px-2 py-1 rounded-md transition cursor-pointer disabled:opacity-60"
+                          title="Atualizar mapas importados em tempo real"
+                        >
+                          <RefreshCw className={`h-3 w-3 ${isRefreshingMaps ? 'animate-spin text-amber-600' : ''}`} />
+                          <span>{isRefreshingMaps ? 'Atualizando...' : 'Atualizar'}</span>
+                        </button>
+                      )}
                     </div>
-                    {isMobileViewport && !mobileUnifyMode && selectedRoutesForUnify.length === 0 && (
-                      <p className="text-[10px] text-slate-500 font-medium sm:hidden">
-                        Aperte e segure um mapa para liberar a opção de unificar mapas.
-                      </p>
+                  </div>
+                  {isMobileViewport && openRoutesList.length > 0 && !mobileUnifyMode && selectedRoutesForUnify.length === 0 && (
+                    <p className="text-[10px] text-slate-500 font-medium sm:hidden">
+                      Aperte e segure um mapa para liberar a opção de unificar mapas.
+                    </p>
+                  )}
+                </div>
+
+                {openRoutesList.length === 0 ? (
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 bg-white border border-dashed border-slate-200 rounded-lg px-3 py-3 text-xs text-slate-500">
+                    <span>Nenhum mapa em aberto recebido até o momento.</span>
+                    {onRefreshMaps && (
+                      <button
+                        type="button"
+                        onClick={handleRefreshMapsClick}
+                        disabled={isRefreshingMaps}
+                        className="inline-flex items-center justify-center gap-1.5 text-[11px] font-bold text-amber-700 bg-amber-50 hover:bg-amber-100 border border-amber-200 px-2.5 py-1.5 rounded-md transition cursor-pointer disabled:opacity-60 shrink-0"
+                      >
+                        <RefreshCw className={`h-3 w-3 ${isRefreshingMaps ? 'animate-spin' : ''}`} />
+                        <span>{isRefreshingMaps ? 'Buscando mapas...' : 'Atualizar Mapas'}</span>
+                      </button>
                     )}
                   </div>
+                ) : (
+                  <>
 
                   {/* Unify Maps Button Banner (shows whenever 1+ map selected in mobileUnifyMode or 2+ maps selected) */}
                   {(mobileUnifyMode || selectedRoutesForUnify.length > 1) && (
@@ -4712,8 +4755,9 @@ export default function ConferenteView({
                       );
                     })}
                   </div>
-                </div>
-              )}
+                  </>
+                )}
+              </div>
  
               <form id="unify-form-section" onSubmit={handleStartNewSession} className="space-y-4">
                 {unifyFormHint && (

@@ -525,7 +525,12 @@ export function mergeIncrementalDbUpdate(
     nextDb.audits = Array.from(resultMap.values());
   }
 
-  // 2. ImportedRoutes: merge by routeMap_routeDate, keeping higher status or newer updatedAt
+  // 2. ImportedRoutes: merge by routeMap_routeDate, respecting explicit deletions and newer updatedAt changes
+  const deletedRouteIds = Array.isArray(incomingRaw._deletedRouteIds) ? new Set(incomingRaw._deletedRouteIds.map((v: any) => String(v || '').trim())) : null;
+  const deletedRouteKeys = Array.isArray(incomingRaw._deletedRouteKeys) ? new Set(incomingRaw._deletedRouteKeys.map((v: any) => String(v || '').trim().toUpperCase())) : null;
+  delete nextDb._deletedRouteIds;
+  delete nextDb._deletedRouteKeys;
+
   if (Array.isArray(incomingRaw.importedRoutes)) {
     const existingRoutes: ImportedRoute[] = Array.isArray(currentRaw.importedRoutes) ? currentRaw.importedRoutes : [];
     const incomingRoutes: ImportedRoute[] = incomingRaw.importedRoutes.filter(Boolean);
@@ -535,7 +540,10 @@ export function mergeIncrementalDbUpdate(
 
     existingRoutes.forEach((r) => {
       const k = getRouteKey(r);
-      if (k !== '_') routeMapByKey.set(k, r);
+      if (k === '_') return;
+      if (deletedRouteIds && r.id && deletedRouteIds.has(String(r.id).trim())) return;
+      if (deletedRouteKeys && deletedRouteKeys.has(k.toUpperCase())) return;
+      routeMapByKey.set(k, r);
     });
 
     incomingRoutes.forEach((inc) => {
@@ -550,12 +558,26 @@ export function mergeIncrementalDbUpdate(
       const incRank = getRouteStatusRank(inc.status);
       const exUp = ex.updatedAt || ex.importedAt || '';
       const incUp = inc.updatedAt || inc.importedAt || '';
-      if (incRank > exRank || (incRank === exRank && (!exUp || incUp >= exUp))) {
-        routeMapByKey.set(k, inc);
+      if (incRank > exRank || (incUp && exUp && incUp > exUp) || (incRank === exRank && (!exUp || incUp >= exUp))) {
+        routeMapByKey.set(k, {
+          ...ex,
+          ...inc,
+          // Keep higher status unless incoming explicitly carries a newer timestamp for the transition
+          status: incRank >= exRank || (incUp && exUp && incUp > exUp) ? inc.status : ex.status
+        });
       }
     });
 
     nextDb.importedRoutes = Array.from(routeMapByKey.values());
+  } else if (deletedRouteIds || deletedRouteKeys) {
+    const existingRoutes: ImportedRoute[] = Array.isArray(currentRaw.importedRoutes) ? currentRaw.importedRoutes : [];
+    nextDb.importedRoutes = existingRoutes.filter((r) => {
+      if (!r) return false;
+      const k = `${normalizeMapCode(r.routeMap || '').toUpperCase()}_${String(r.routeDate || '').slice(0, 10)}`.toUpperCase();
+      if (deletedRouteIds && r.id && deletedRouteIds.has(String(r.id).trim())) return false;
+      if (deletedRouteKeys && deletedRouteKeys.has(k)) return false;
+      return true;
+    });
   }
 
   // 3. Collaborative productivity & alert arrays: union by id (incoming overrides matching id, preserves other collaborators' items)

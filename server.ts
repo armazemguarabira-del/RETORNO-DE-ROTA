@@ -557,6 +557,27 @@ async function startServer() {
     }
   });
 
+  // POST /api/db/delete-routes - Explicitly remove deleted imported routes from server DB and broadcast via SSE
+  app.post('/api/db/delete-routes', (req, res) => {
+    const { routeIds, routeKeys } = req.body || {};
+    const idSet = new Set<string>(Array.isArray(routeIds) ? routeIds.map((v: any) => String(v || '').trim()).filter(Boolean) : []);
+    const keySet = new Set<string>(Array.isArray(routeKeys) ? routeKeys.map((v: any) => String(v || '').trim().toUpperCase()).filter(Boolean) : []);
+    if (Array.isArray(currentDb.importedRoutes) && (idSet.size > 0 || keySet.size > 0)) {
+      currentDb.importedRoutes = currentDb.importedRoutes.filter((r: any) => {
+        if (!r) return false;
+        const normMap = String(r.routeMap || '').trim().replace(/^0+/, '').toUpperCase();
+        const rDate = String(r.routeDate || '').slice(0, 10);
+        const key = `${normMap}_${rDate}`;
+        if (r.id && idSet.has(String(r.id).trim())) return false;
+        if (keySet.has(key)) return false;
+        return true;
+      });
+      saveDatabaseToFile();
+      broadcastSSEUpdate({ db: { importedRoutes: currentDb.importedRoutes } });
+    }
+    return res.json({ success: true, importedRoutes: currentDb.importedRoutes || [] });
+  });
+
   // POST /api/recover-historical - Consolidate historical & retroactive records into database.json
   app.post('/api/recover-historical', (req, res) => {
     try {

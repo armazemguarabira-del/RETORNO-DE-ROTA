@@ -13,7 +13,10 @@ import {
   Vehicle, 
   Driver, 
   Product,
-  ActiveAsset
+  ActiveAsset,
+  FiveSEntry,
+  SafetyReport,
+  ZeroBreakDeclaration
 } from '../types';
 import { 
   Layers, 
@@ -66,9 +69,11 @@ import {
   Trophy
 } from 'lucide-react';
 import { isClientFirebaseActive, saveDirectlyToFirestore, patchDocInFirestore, saveDocToFirestore, deleteDocFromFirestore } from '../clientFirebase';
+import { calculateEmpilhadorDailyMetrics, getLocalDateStr, getLocalHHMM } from '../utils/ligaAnalytics';
 
 export interface EmpilhadorViewProps {
   currentUser: User;
+  users?: User[];
   empilhadores: Empilhador[];
   onSaveEmpilhadores: (empilhadores: Empilhador[]) => void;
   carregamentos: CarregamentoProcess[];
@@ -85,6 +90,9 @@ export interface EmpilhadorViewProps {
   drivers?: Driver[];
   products?: Product[];
   activeAssets?: ActiveAsset[];
+  fiveSEntries?: FiveSEntry[];
+  safetyReports?: SafetyReport[];
+  zeroBreakDeclarations?: ZeroBreakDeclaration[];
   onNavigateTab?: (tab: string) => void;
 }
 
@@ -151,6 +159,7 @@ export interface ConnectedVehicle {
 
 export default function EmpilhadorView({
   currentUser,
+  users = [],
   empilhadores = [],
   onSaveEmpilhadores,
   carregamentos = [],
@@ -167,6 +176,9 @@ export default function EmpilhadorView({
   drivers = [],
   products = [],
   activeAssets = [],
+  fiveSEntries = [],
+  safetyReports = [],
+  zeroBreakDeclarations = [],
   onNavigateTab
 }: EmpilhadorViewProps) {
   const isOperatorOnly = currentUser.role === 'empilhador';
@@ -247,8 +259,16 @@ export default function EmpilhadorView({
     });
   };
 
-  // Helper date normalization
-  const todayStr = useMemo(() => new Date().toISOString().split('T')[0], []);
+  // Helper date normalization (local calendar day)
+  const todayStr = useMemo(() => getLocalDateStr(), []);
+
+  const toLocalIsoForHHMM = (dateStr: string, hhmm?: string): string | undefined => {
+    if (!hhmm) return undefined;
+    const clean = hhmm.trim().substring(0, 5);
+    if (!/^\d{2}:\d{2}$/.test(clean)) return undefined;
+    const dt = new Date(`${dateStr}T${clean}:00`);
+    return Number.isNaN(dt.getTime()) ? `${dateStr}T${clean}:00` : dt.toISOString();
+  };
 
   const calculateCiclo = (routeDateStr?: string): 'D0' | 'D1' | 'D2' | 'D3' | 'D4+' => {
     if (!routeDateStr) return 'D0';
@@ -740,6 +760,29 @@ export default function EmpilhadorView({
     });
   }, [connectedVehicles, searchTerm, filterCategory, filterEmpilhador, filterCiclo, filterDate]);
 
+  // Live Liga DPO scorecard for active Empilhador (updated in real time by Assistente + EFD movements)
+  const liveLigaSubjectUser = useMemo(() => {
+    if (currentUser.role === 'empilhador') return currentUser;
+    const empUsers = (users || []).filter(u => u.role === 'empilhador');
+    return empUsers[0] || currentUser;
+  }, [currentUser, users]);
+
+  const liveLigaMetrics = useMemo(
+    () =>
+      calculateEmpilhadorDailyMetrics(
+        todayStr,
+        liveLigaSubjectUser,
+        carregamentos,
+        importedRoutes,
+        zeroBreakDeclarations,
+        safetyReports,
+        users,
+        fiveSEntries,
+        audits
+      ),
+    [todayStr, liveLigaSubjectUser, carregamentos, importedRoutes, zeroBreakDeclarations, safetyReports, users, fiveSEntries, audits]
+  );
+
   // Tasks for logged in operator
   const myTasks = useMemo(() => {
     if (!currentOperator) return [];
@@ -784,7 +827,7 @@ export default function EmpilhadorView({
     const opId = selectedEmp?.id || currentOperator?.id || currentUser.id;
     const dockToUse = checklistDock || (checklistVehicle.dock !== 'D0' ? checklistVehicle.dock : 'DOCA 01');
     const note = `Início com Giro 360º e Trava-rodas (${opName})`;
-    const startTimeIso = checklistStartTime ? `${todayStr}T${checklistStartTime}:00.000Z` : nowIso;
+    const startTimeIso = toLocalIsoForHHMM(todayStr, checklistStartTime) || nowIso;
 
     const checklistData = {
       giro360: true,
@@ -1245,12 +1288,12 @@ export default function EmpilhadorView({
     setSelectedVehicle(vehicle);
     setEditStartTime(
       vehicle.unloadingStartTime 
-        ? (vehicle.unloadingStartTime.includes('T') ? vehicle.unloadingStartTime.substring(11, 16) : vehicle.unloadingStartTime)
+        ? getLocalHHMM(vehicle.unloadingStartTime)
         : '10:59'
     );
     setEditEndTime(
       vehicle.unloadingEndTime 
-        ? (vehicle.unloadingEndTime.includes('T') ? vehicle.unloadingEndTime.substring(11, 16) : vehicle.unloadingEndTime)
+        ? getLocalHHMM(vehicle.unloadingEndTime)
         : '11:25'
     );
     setEditDock(vehicle.dock || 'DOCA 01');
@@ -1264,8 +1307,9 @@ export default function EmpilhadorView({
     if (!selectedVehicle) return;
 
     const op = empilhadores.find(o => o.id === editEmpilhadorId);
-    const startIso = editStartTime ? `${todayStr}T${editStartTime}:00.000Z` : undefined;
-    const endIso = editEndTime ? `${todayStr}T${editEndTime}:00.000Z` : undefined;
+    const vehicleRefDate = selectedVehicle.routeDate || todayStr;
+    const startIso = toLocalIsoForHHMM(vehicleRefDate, editStartTime);
+    const endIso = toLocalIsoForHHMM(vehicleRefDate, editEndTime);
     const statusVal: ConnectedVehicle['descarregamentoStatus'] = editIsPernoite 
       ? 'PERNOITE' 
       : (endIso ? 'DESCARREGADO' : (startIso ? 'EM_DESCARGA' : 'AGUARDANDO_DESCARGA'));
@@ -1529,6 +1573,168 @@ export default function EmpilhadorView({
           <div className="bg-slate-950 border border-slate-800 rounded-lg px-2 py-1 flex items-center space-x-1 text-[10px] text-slate-300 font-bold whitespace-nowrap">
             <span>🦺</span>
             <span>Colete</span>
+          </div>
+        </div>
+      </div>
+
+      {/* 2B. MINHA LIGA DPO HOJE • PONTUAÇÃO AO VIVO (EFD + AVALIAÇÃO ASSISTENTE) */}
+      <div
+        id="empilhador_liga_live_card"
+        className="bg-slate-900 border border-slate-800 rounded-2xl p-4 shadow-lg space-y-3"
+      >
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-2.5 border-b border-slate-800">
+          <div className="flex items-center gap-2.5">
+            <div className="w-9 h-9 rounded-xl bg-amber-500/20 border border-amber-500/40 flex items-center justify-center text-amber-400 shrink-0">
+              <Trophy className="h-5 w-5" />
+            </div>
+            <div>
+              <div className="text-[10px] font-black uppercase tracking-wider text-amber-400">
+                Liga Operacional DPO • Atualização em Tempo Real
+              </div>
+              <div className="text-xs sm:text-sm font-black text-white">
+                Pontuação Hoje ({liveLigaSubjectUser.name})
+              </div>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <span
+              className={`px-3 py-1 rounded-xl text-xs font-black tabular-nums border ${
+                liveLigaMetrics.allGoalsMet
+                  ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-300'
+                  : liveLigaMetrics.totalPoints > 0
+                    ? 'bg-amber-500/20 border-amber-400/50 text-amber-300'
+                    : 'bg-slate-800 border-slate-700 text-slate-300'
+              }`}
+            >
+              {liveLigaMetrics.totalPoints} / 5 pts hoje
+            </span>
+            {onNavigateTab && (
+              <button
+                type="button"
+                onClick={() => onNavigateTab('liga')}
+                className="px-3 py-1 rounded-xl bg-slate-800 hover:bg-slate-700 text-white border border-slate-700 text-xs font-bold cursor-pointer transition"
+              >
+                Abrir Liga
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+          {/* 1. EFD <= 22:00 (2 pts) */}
+          <div
+            className={`rounded-xl p-3 border ${
+              liveLigaMetrics.efdPassed
+                ? 'bg-emerald-950/50 border-emerald-500/40'
+                : 'bg-slate-950/80 border-slate-800'
+            }`}
+          >
+            <div className="flex items-center justify-between text-[10px] font-black uppercase">
+              <span className="text-blue-400">EFD Não-Pernoite ≤ 22h</span>
+              <span className={liveLigaMetrics.efdPassed ? 'text-emerald-400' : 'text-slate-400'}>
+                {liveLigaMetrics.efdPoints}/2 pts
+              </span>
+            </div>
+            <div className="text-xs font-black text-white mt-1.5">
+              {liveLigaMetrics.efdPassed
+                ? '✓ Meta Atingida (+2 pts)'
+                : liveLigaMetrics.lateVehiclesCount > 0
+                  ? `✕ ${liveLigaMetrics.lateVehiclesCount} após 22:00`
+                  : liveLigaMetrics.nonPernoiteTotalCount > 0
+                    ? `⏳ ${liveLigaMetrics.nonPernoiteUnloadedCount}/${liveLigaMetrics.nonPernoiteTotalCount} desc.`
+                    : '⏳ Sem descargas hoje'}
+            </div>
+          </div>
+
+          {/* 2. Quebra por Movimentação (1 pt) */}
+          <div
+            className={`rounded-xl p-3 border ${
+              liveLigaMetrics.zeroBreaksStatus === 'pontuou'
+                ? 'bg-emerald-950/50 border-emerald-500/40'
+                : liveLigaMetrics.zeroBreaksStatus === 'nao_pontuou'
+                  ? 'bg-rose-950/50 border-rose-500/40'
+                  : 'bg-slate-950/80 border-slate-800'
+            }`}
+          >
+            <div className="flex items-center justify-between text-[10px] font-black uppercase">
+              <span className="text-amber-400">Quebra por Movimentação</span>
+              <span className={liveLigaMetrics.zeroBreaksPassed ? 'text-emerald-400' : 'text-slate-400'}>
+                {liveLigaMetrics.zeroBreaksPoints}/1 pt
+              </span>
+            </div>
+            <div className="text-xs font-black text-white mt-1.5">
+              {liveLigaMetrics.zeroBreaksStatus === 'pontuou'
+                ? '✓ Pontuou (+1 pt)'
+                : liveLigaMetrics.zeroBreaksStatus === 'nao_pontuou'
+                  ? '✕ Não Pontuou (0 pts)'
+                  : '⏳ Aguardando Assistente'}
+            </div>
+            {liveLigaMetrics.breakDecl?.evaluatedBy && (
+              <div className="text-[10px] text-slate-400 mt-0.5 truncate">
+                Por: {liveLigaMetrics.breakDecl.evaluatedBy}
+              </div>
+            )}
+          </div>
+
+          {/* 3. 5S Empilhadeira (1 pt) */}
+          <div
+            className={`rounded-xl p-3 border ${
+              liveLigaMetrics.fiveSStatus === 'pontuou'
+                ? 'bg-emerald-950/50 border-emerald-500/40'
+                : liveLigaMetrics.fiveSStatus === 'nao_pontuou'
+                  ? 'bg-rose-950/50 border-rose-500/40'
+                  : 'bg-slate-950/80 border-slate-800'
+            }`}
+          >
+            <div className="flex items-center justify-between text-[10px] font-black uppercase">
+              <span className="text-cyan-400">5S Empilhadeira</span>
+              <span className={liveLigaMetrics.fiveSPassed ? 'text-emerald-400' : 'text-slate-400'}>
+                {liveLigaMetrics.fiveSPoints}/1 pt
+              </span>
+            </div>
+            <div className="text-xs font-black text-white mt-1.5">
+              {liveLigaMetrics.fiveSStatus === 'pontuou'
+                ? '✓ Pontuou (+1 pt)'
+                : liveLigaMetrics.fiveSStatus === 'nao_pontuou'
+                  ? '✕ Não Pontuou (0 pts)'
+                  : '⏳ Aguardando Assistente'}
+            </div>
+            {liveLigaMetrics.fiveSEntry?.evaluatedBy && (
+              <div className="text-[10px] text-slate-400 mt-0.5 truncate">
+                Por: {liveLigaMetrics.fiveSEntry.evaluatedBy}
+              </div>
+            )}
+          </div>
+
+          {/* 4. Relato de Anomalia (1 pt) */}
+          <div
+            className={`rounded-xl p-3 border ${
+              liveLigaMetrics.anomaliaStatus === 'pontuou'
+                ? 'bg-emerald-950/50 border-emerald-500/40'
+                : liveLigaMetrics.anomaliaStatus === 'nao_pontuou'
+                  ? 'bg-rose-950/50 border-rose-500/40'
+                  : 'bg-slate-950/80 border-slate-800'
+            }`}
+          >
+            <div className="flex items-center justify-between text-[10px] font-black uppercase">
+              <span className="text-indigo-400">Relato de Anomalia</span>
+              <span className={liveLigaMetrics.safetyPassed ? 'text-emerald-400' : 'text-slate-400'}>
+                {liveLigaMetrics.safetyPoints}/1 pt
+              </span>
+            </div>
+            <div className="text-xs font-black text-white mt-1.5">
+              {liveLigaMetrics.anomaliaStatus === 'pontuou'
+                ? '✓ Pontuou (+1 pt)'
+                : liveLigaMetrics.anomaliaStatus === 'nao_pontuou'
+                  ? '✕ Não Pontuou (0 pts)'
+                  : '⏳ Aguardando Assistente'}
+            </div>
+            {liveLigaMetrics.safetyReportEntry?.evaluatedBy && (
+              <div className="text-[10px] text-slate-400 mt-0.5 truncate">
+                Por: {liveLigaMetrics.safetyReportEntry.evaluatedBy}
+              </div>
+            )}
           </div>
         </div>
       </div>

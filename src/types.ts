@@ -575,9 +575,13 @@ export interface FiveSEntry {
   userName: string;
   userRole: 'conferente' | 'empilhador';
   date: string; // YYYY-MM-DD
-  photoUrl: string;
+  photoUrl?: string;
+  passed?: boolean; // true = pontuou no 5S Empilhadeira, false = não pontuou
+  source?: 'assistente' | 'colaborador';
+  evaluatedBy?: string;
   notes?: string;
   createdAt: string;
+  updatedAt?: string;
 }
 
 export interface SafetyReport {
@@ -586,11 +590,15 @@ export interface SafetyReport {
   userName: string;
   date: string; // YYYY-MM-DD
   time: string; // HH:mm
-  photoUrl: string;
+  photoUrl?: string;
   description: string;
   category: 'SEGURANCA' | 'QUALIDADE' | 'ANOMALIA';
   status: 'REGISTRADO' | 'ANALISADO';
+  passed?: boolean; // true = pontuou no Relato de Anomalia, false = não pontuou
+  source?: 'assistente' | 'colaborador';
+  evaluatedBy?: string;
   createdAt: string;
+  updatedAt?: string;
 }
 
 export interface BlitzRefugoItem {
@@ -622,7 +630,10 @@ export interface ZeroBreakDeclaration {
   userName: string;
   hasBreak: boolean; // false = 0 quebras (pontua)
   justification?: string;
+  source?: 'assistente' | 'colaborador';
+  evaluatedBy?: string;
   declaredAt: string;
+  updatedAt?: string;
 }
 
 /**

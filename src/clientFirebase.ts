@@ -145,7 +145,8 @@ export function getDocIdForCollection(colName: string, item: any): string {
 
   if (mappedCol === "importedRoutes") {
     const mapStr = item.routeMap ? sanitizeId(item.routeMap) : "";
-    const dateStr = item.routeDate ? sanitizeId(item.routeDate) : "";
+    const rawDate = item.routeDate ? String(item.routeDate).trim().slice(0, 10) : "";
+    const dateStr = rawDate ? sanitizeId(rawDate) : "";
     if (mapStr && dateStr) {
       return `${mapStr}_${dateStr}`;
     }
@@ -224,9 +225,22 @@ let clientAuthError: string | null = null;
 let lastAuthAttemptTime = 0;
 const AUTH_COOLDOWN_MS = 25000;
 let lastSuccessfulSyncTime = 0;
+const lastSyncTimeByCollection: Record<string, number> = {};
 
 export function getLastSuccessfulSyncTime(): number {
   return lastSuccessfulSyncTime;
+}
+
+export function getLastCollectionSyncTime(colName: string): number {
+  const targetCol = COLLECTION_MAP[colName] || colName;
+  return lastSyncTimeByCollection[targetCol] || 0;
+}
+
+function markCollectionSyncSuccess(colName: string) {
+  const now = Date.now();
+  const targetCol = COLLECTION_MAP[colName] || colName;
+  lastSyncTimeByCollection[targetCol] = now;
+  markSyncSuccess();
 }
 
 let isFirestoreQuotaExceeded = false;
@@ -787,6 +801,33 @@ export async function deleteDocFromFirestore(colName: string, docId: string): Pr
   }
 }
 
+export async function deleteDocsFromFirestore(colName: string, docIds: string[]): Promise<boolean> {
+  const db = getClientFirestore();
+  const uniqueIds = Array.from(new Set((docIds || []).map(id => String(id || '').trim()).filter(Boolean)));
+  if (!db || uniqueIds.length === 0) return false;
+  try {
+    const targetCol = COLLECTION_MAP[colName] || colName;
+    const colCache = getColCache(targetCol);
+    const batchSize = 400;
+    for (let i = 0; i < uniqueIds.length; i += batchSize) {
+      const chunk = uniqueIds.slice(i, i + batchSize);
+      const batch = writeBatch(db);
+      chunk.forEach(id => {
+        batch.delete(doc(db, targetCol, id));
+      });
+      await batch.commit();
+      chunk.forEach(id => colCache.delete(id));
+    }
+    persistColCache(targetCol);
+    return true;
+  } catch (err) {
+    console.warn(`[ClientFirebase] Erro ao deletar lote na coleção '${colName}':`, err);
+    if (isPermissionError(err)) checkPermissionError(err);
+    if (isQuotaError(err)) checkQuotaError(err);
+    return false;
+  }
+}
+
 export async function saveDocsToFirestore(colName: string, items: any[], syncDeletions: boolean = false, forceWrite: boolean = false): Promise<boolean> {
   const db = getClientFirestore();
   if (!db || !items) return false;
@@ -940,7 +981,7 @@ export async function saveTargetedBatchToFirestore(
   return Promise.race([commitWork(), timeoutGuard]);
 }
 
-export async function saveDirectlyToFirestore(payload: any, forceWrite: boolean = false, syncDeletions: boolean = true): Promise<boolean> {
+export async function saveDirectlyToFirestore(payload: any, forceWrite: boolean = false, syncDeletions: boolean = false): Promise<boolean> {
   const db = getClientFirestore();
   if (!db || !payload || hasClientPermissionError) return false;
   try {
@@ -1045,7 +1086,8 @@ function attachReattachRequestListener() {
   });
 }
 
-const WATCHDOG_INTERVAL_MS = 60000;
+const WATCHDOG_INTERVAL_MS = 30000;
+let activeAttachFn: ((colName: string) => void) | null = null;
 
 function startConnectionWatchdog() {
   if (watchdogInterval || typeof window === "undefined") return;
@@ -1053,11 +1095,23 @@ function startConnectionWatchdog() {
     if (typeof navigator !== "undefined" && !navigator.onLine) return;
     if (typeof document !== "undefined" && document.visibilityState !== 'visible') return;
     if (!activeOnUpdateCallback) return;
-    // Only re-attach if listeners were unexpectedly lost or cleared
+    const skipSet = new Set(activeSubscribeOptions?.skipCollections || []);
     const activeCount = Object.keys(activeUnsubscribes).length;
     if (activeCount === 0 && TRACKED_COLLECTIONS.length > 0) {
       console.warn(`[ClientFirebase] Listeners do Firestore vazios. Restaurando escuta em tempo real...`);
       forceReconnect();
+      return;
+    }
+    // Re-attach any individual dropped collection listener (e.g. importedRoutes or audits) without waiting for all 18 to drop
+    if (activeAttachFn && !hasClientPermissionError) {
+      TRACKED_COLLECTIONS.forEach((colName) => {
+        if (skipSet.has(colName)) return;
+        const retryState = COLLECTION_RETRY_STATE[colName];
+        if (!activeUnsubscribes[colName] && !retryState?.timer) {
+          console.warn(`[ClientFirebase] Listener da coleção '${colName}' ausente. Reanexando...`);
+          activeAttachFn?.(colName);
+        }
+      });
     }
   }, WATCHDOG_INTERVAL_MS);
 }
@@ -1156,9 +1210,9 @@ export function subscribeToFirestore(
         const unsub = onSnapshot(docRef, (docSnap) => {
           if (myGeneration !== reconnectGeneration) return;
           resetCollectionRetryState(colName);
-          markSyncSuccess();
+          markCollectionSyncSuccess(colName);
           if (typeof window !== "undefined") {
-            window.dispatchEvent(new CustomEvent('firestore_synced', { detail: { time: lastSuccessfulSyncTime } }));
+            window.dispatchEvent(new CustomEvent('firestore_synced', { detail: { time: lastSuccessfulSyncTime, colName } }));
           }
           if (docSnap.exists()) {
             const data = docSnap.data();
@@ -1181,9 +1235,9 @@ export function subscribeToFirestore(
         const unsub = onSnapshot(collRef, (snapshot) => {
           if (myGeneration !== reconnectGeneration) return;
           resetCollectionRetryState(colName);
-          markSyncSuccess();
+          markCollectionSyncSuccess(colName);
           if (typeof window !== "undefined") {
-            window.dispatchEvent(new CustomEvent('firestore_synced', { detail: { time: lastSuccessfulSyncTime } }));
+            window.dispatchEvent(new CustomEvent('firestore_synced', { detail: { time: lastSuccessfulSyncTime, colName } }));
           }
 
           // Seed consolidated historical + default records when server collections are empty (unless platform was explicitly reset)
@@ -1294,6 +1348,8 @@ export function subscribeToFirestore(
     }
   };
 
+  activeAttachFn = attach;
+
   TRACKED_COLLECTIONS.forEach((colName) => {
     if (skipSet.has(colName)) return;
     resetCollectionRetryState(colName);
@@ -1306,6 +1362,7 @@ export function subscribeToFirestore(
   return () => {
     if (myGeneration === reconnectGeneration) {
       activeOnUpdateCallback = null;
+      activeAttachFn = null;
       stopConnectionWatchdog();
       Object.values(activeUnsubscribes).forEach((unsub) => {
         try {
@@ -1319,6 +1376,7 @@ export function subscribeToFirestore(
 }
 
 function handleSubscriptionError(error: any, colName: string, generation: number, attach: (c: string) => void) {
+  delete activeUnsubscribes[colName];
   if (isPermissionError(error)) {
     checkPermissionError(error, OperationType.LIST, colName);
   } else if (isQuotaError(error)) {
@@ -1328,6 +1386,60 @@ function handleSubscriptionError(error: any, colName: string, generation: number
   }
   if (generation === reconnectGeneration && !hasClientPermissionError) {
     scheduleCollectionRetry(colName, generation, attach);
+  }
+}
+
+export async function fetchCollectionsFromFirestore(colNames: string[]): Promise<Record<string, any> | null> {
+  const db = getClientFirestore();
+  if (!db || !Array.isArray(colNames) || colNames.length === 0) return null;
+  const result: Record<string, any> = {};
+  try {
+    await Promise.all(
+      colNames.map(async (colName) => {
+        try {
+          const targetCol = COLLECTION_MAP[colName] || colName;
+          const snap = await getDocs(collection(db, targetCol));
+          const colCache = getColCache(targetCol);
+          const currentServerIds = new Set<string>();
+          const items = snap.docs.map((d) => {
+            const data = d.data();
+            const docId = d.id;
+            currentServerIds.add(docId);
+            const itemWithId = { ...data, id: docId };
+            colCache.set(docId, canonicalJson(itemWithId));
+            if (targetCol === "audits") {
+              return {
+                ...itemWithId,
+                items: Array.isArray(data.items) ? data.items : [],
+                assets: Array.isArray(data.assets) ? data.assets : [],
+                history: Array.isArray(data.history) ? data.history : [],
+                unifiedMaps: Array.isArray(data.unifiedMaps) ? data.unifiedMaps : [],
+              };
+            }
+            return itemWithId;
+          });
+          for (const cachedId of Array.from(colCache.keys())) {
+            if (!currentServerIds.has(cachedId)) {
+              colCache.delete(cachedId);
+            }
+          }
+          result[targetCol] = items;
+          markCollectionSyncSuccess(targetCol);
+          if (typeof window !== "undefined") {
+            window.dispatchEvent(new CustomEvent('firestore_synced', { detail: { time: lastSuccessfulSyncTime, colName: targetCol } }));
+          }
+        } catch (err) {
+          if (isPermissionError(err)) {
+            checkPermissionError(err, OperationType.LIST, colName);
+          } else {
+            checkQuotaError(err);
+          }
+        }
+      })
+    );
+    return Object.keys(result).length > 0 ? result : null;
+  } catch {
+    return null;
   }
 }
 

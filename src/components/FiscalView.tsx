@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
-import { User, Driver, Vehicle, Product, ActiveAsset, AuditSession, AuditItem, AuditAssetItem, AuditExchangeItem, FiscalAlert, ImportedRoute, RouteObservation, Vale, ValeCollaborator, ReturnForecast, CarregamentoProcess, getAssetCode, getAssetCanonicalName, isExemptAsset, getAssetUnitCost, normalizeMapCode } from '../types';
+import { User, Driver, Vehicle, Product, ActiveAsset, AuditSession, AuditItem, AuditAssetItem, AuditExchangeItem, FiscalAlert, ImportedRoute, RouteObservation, Vale, ValeCollaborator, ReturnForecast, CarregamentoProcess, FiveSEntry, SafetyReport, ZeroBreakDeclaration, getAssetCode, getAssetCanonicalName, isExemptAsset, getAssetUnitCost, normalizeMapCode } from '../types';
 import { UnifiedCalendarPicker } from './UnifiedCalendarPicker';
-import { isClientFirebaseActive, saveDirectlyToFirestore, saveTargetedBatchToFirestore } from '../clientFirebase';
+import { isClientFirebaseActive, saveDirectlyToFirestore, saveTargetedBatchToFirestore, deleteDocsFromFirestore, getDocIdForCollection } from '../clientFirebase';
 import { ClipboardCheck, ShieldAlert, ArrowRight, ShieldCheck, CheckSquare, AlertTriangle, HelpCircle, Search, RefreshCw, XCircle, DollarSign, Calendar, SlidersHorizontal, FileSpreadsheet, Clock, CheckCircle2, Shield, Trash2, Camera, BarChart3, AlertCircle, Plus, PlusCircle, FileText, Check, Award, Eye, Calculator, Folder, Copy, X, ArrowUpCircle, ArrowDownCircle, Sparkles, FolderOpen, Download, FileCheck, PackageCheck, UserPlus, FileJson, Archive, Moon, Info, Edit3, Users, Table, LayoutGrid, Filter, Layers, Printer, Zap } from 'lucide-react';
 import { ImageDB, PhotoRecord } from '../imageDb';
 import { jsPDF } from 'jspdf';
@@ -11,6 +11,7 @@ import { getSkuClosedPrice } from '../utils/prices';
 import { parseAndProcessFile, ProcessImportResult } from '../utils/excelImportHelper';
 import * as XLSX from 'xlsx';
 import { ensureNormalizedSessionAssets } from '../utils/ligaAnalytics';
+import AssistenteEmpilhadorSideGuide from './AssistenteEmpilhadorSideGuide';
 
 function AuditPhotoViewer({ auditId }: { auditId: string }) {
   const [photos, setPhotos] = React.useState<PhotoRecord[]>([]);
@@ -308,6 +309,14 @@ interface FiscalViewProps {
   onSaveForecasts?: (forecasts: ReturnForecast[]) => void;
   carregamentos?: any[];
   onSaveCarregamentos?: (carregamentos: any[]) => void;
+  fiveSEntries?: FiveSEntry[];
+  safetyReports?: SafetyReport[];
+  zeroBreakDeclarations?: ZeroBreakDeclaration[];
+  onSaveLigaData?: (data: {
+    fiveSEntries?: FiveSEntry[];
+    safetyReports?: SafetyReport[];
+    zeroBreakDeclarations?: ZeroBreakDeclaration[];
+  }) => void;
 }
 
 function splitCsvLine(line: string, sep: string): string[] {
@@ -849,10 +858,18 @@ export default function FiscalView({
   returnForecasts = [],
   onSaveForecasts,
   carregamentos = [],
-  onSaveCarregamentos
+  onSaveCarregamentos,
+  fiveSEntries = [],
+  safetyReports = [],
+  zeroBreakDeclarations = [],
+  onSaveLigaData
 }: FiscalViewProps) {
   // Navigation / Workspace selection
   const [activeSession, setActiveSession] = useState<AuditSession | null>(null);
+  const canScoreEmpilhadores = currentUser.role === 'auxiliar_logistica' || currentUser.role === 'gestor';
+  const [showEmpilhadorSideGuide, setShowEmpilhadorSideGuide] = useState<boolean>(
+    () => currentUser.role === 'auxiliar_logistica'
+  );
 
   // Toggle Pernoite across all modules (Imported Routes, Audits, Forecasts, Carregamentos)
   const handleTogglePernoite = (target: { routeMap?: string; plate?: string; isPernoite?: boolean }) => {
@@ -4058,8 +4075,9 @@ export default function FiscalView({
 
     // 1. Always strip Blitz from any route that became Pernoite
     if (pernoiteBlitzRoutes.length > 0) {
+      const nowIso = new Date().toISOString();
       const pernoiteIds = new Set(pernoiteBlitzRoutes.map(r => r.id));
-      const updated = importedRoutes.map(r => pernoiteIds.has(r.id) ? { ...r, isBlitz: false } : r);
+      const updated = importedRoutes.map(r => pernoiteIds.has(r.id) ? { ...r, isBlitz: false, updatedAt: nowIso } : r);
       onSaveImportedRoutes(updated);
       return;
     }
@@ -4070,6 +4088,7 @@ export default function FiscalView({
       if (nonPernoiteRoutes.length === 0) return;
       autoDrawnBlitzDatesRef.current.add(routeImportDate);
 
+      const nowIso = new Date().toISOString();
       const targetCount = Math.min(2, nonPernoiteRoutes.length);
       const blitzMaps = selectCircularBlitzRoutes(routesForActiveDate, returnForecasts, [], audits, targetCount);
       const updated = importedRoutes.map(r => {
@@ -4077,7 +4096,7 @@ export default function FiscalView({
         if (isThisDate) {
           const shouldBeBlitz = blitzMaps.includes(r.routeMap);
           if (Boolean(r.isBlitz) !== shouldBeBlitz) {
-            return { ...r, isBlitz: shouldBeBlitz };
+            return { ...r, isBlitz: shouldBeBlitz, updatedAt: nowIso };
           }
         }
         return r;
@@ -4142,7 +4161,18 @@ export default function FiscalView({
     const routeMapUpper = (route.routeMap || '').toUpperCase().trim();
     const plateUpper = (route.plate || '').toUpperCase().trim();
 
-    // 1. Remove from imported routes
+    // 1. Remove from imported routes (track exact doc IDs and routeKeys for safe deletion)
+    const deletedRoutesList = (importedRoutes || []).filter(r => {
+      const rMapNorm = normalizeMapCode(r.routeMap).toUpperCase();
+      const rMapUpper = (r.routeMap || '').toUpperCase().trim();
+      if (r.id === route.id) return true;
+      if (routeMapUpper && (rMapUpper === routeMapUpper || rMapNorm === routeMapNorm)) return true;
+      return false;
+    });
+    const deletedRouteDocIds = deletedRoutesList.map(r => getDocIdForCollection('importedRoutes', r));
+    const deletedRouteRawIds = deletedRoutesList.map(r => r.id).filter(Boolean);
+    const deletedRouteKeys = deletedRoutesList.map(r => `${normalizeMapCode(r.routeMap).toUpperCase()}_${String(r.routeDate || '').slice(0, 10)}`);
+
     const updatedRoutes = (importedRoutes || []).filter(r => {
       const rMapNorm = normalizeMapCode(r.routeMap).toUpperCase();
       const rMapUpper = (r.routeMap || '').toUpperCase().trim();
@@ -4156,65 +4186,79 @@ export default function FiscalView({
 
     // 2. Remove from audits
     let updatedAudits = audits || [];
+    let deletedAuditIds: string[] = [];
     if (onSaveAudits && audits) {
-      updatedAudits = audits.filter(a => {
+      const isMatchAudit = (a: AuditSession) => {
         const aMapNorm = normalizeMapCode(a.routeMap).toUpperCase();
         const aMapUpper = (a.routeMap || '').toUpperCase().trim();
         const aPlateUpper = (a.plate || '').toUpperCase().trim();
         const isMapMatch = routeMapUpper && (aMapUpper === routeMapUpper || aMapNorm === routeMapNorm);
         const isPlateMatch = plateUpper && aPlateUpper === plateUpper && (isMapMatch || !a.routeMap);
-        return !isMapMatch && !isPlateMatch;
-      });
+        return Boolean(isMapMatch || isPlateMatch);
+      };
+      deletedAuditIds = audits.filter(isMatchAudit).map(a => getDocIdForCollection('audits', a));
+      updatedAudits = audits.filter(a => !isMatchAudit(a));
       onSaveAudits(updatedAudits);
     }
 
     // 3. Remove from carregamentos
     let updatedCarreg = carregamentos || [];
+    let deletedCarregIds: string[] = [];
     if (onSaveCarregamentos && carregamentos) {
-      updatedCarreg = carregamentos.filter(c => {
+      const isMatchCarreg = (c: CarregamentoProcess) => {
         const cMapNorm = normalizeMapCode(c.routeMap).toUpperCase();
         const cMapUpper = (c.routeMap || '').toUpperCase().trim();
         const cPlateUpper = (c.plate || '').toUpperCase().trim();
         const isMapMatch = routeMapUpper && (cMapUpper === routeMapUpper || cMapNorm === routeMapNorm);
         const isPlateMatch = plateUpper && cPlateUpper === plateUpper && (isMapMatch || !c.routeMap);
-        return !isMapMatch && !isPlateMatch;
-      });
+        return Boolean(isMapMatch || isPlateMatch);
+      };
+      deletedCarregIds = carregamentos.filter(isMatchCarreg).map(c => getDocIdForCollection('carregamentoProcesses', c));
+      updatedCarreg = carregamentos.filter(c => !isMatchCarreg(c));
       onSaveCarregamentos(updatedCarreg);
     }
 
     // 4. Remove from vales
     let updatedVales = vales || [];
+    let deletedValeIds: string[] = [];
     if (onSaveVales && vales) {
-      updatedVales = vales.filter(v => {
+      const isMatchVale = (v: Vale) => {
         const vMapNorm = normalizeMapCode(v.routeMap).toUpperCase();
         const vMapUpper = (v.routeMap || '').toUpperCase().trim();
-        return !routeMapUpper || (vMapUpper !== routeMapUpper && vMapNorm !== routeMapNorm);
-      });
+        return Boolean(routeMapUpper && (vMapUpper === routeMapUpper || vMapNorm === routeMapNorm));
+      };
+      deletedValeIds = vales.filter(isMatchVale).map(v => getDocIdForCollection('vales', v));
+      updatedVales = vales.filter(v => !isMatchVale(v));
       onSaveVales(updatedVales);
     }
 
     // 5. Remove from alerts
     let updatedAlerts = fiscalAlerts || [];
+    let deletedAlertIds: string[] = [];
     if (onSaveAlerts && fiscalAlerts) {
-      updatedAlerts = fiscalAlerts.filter(al => {
+      const isMatchAlert = (al: FiscalAlert) => {
         const alMapNorm = normalizeMapCode(al.routeMap).toUpperCase();
         const alMapUpper = (al.routeMap || '').toUpperCase().trim();
-        return !routeMapUpper || (alMapUpper !== routeMapUpper && alMapNorm !== routeMapNorm);
-      });
+        return Boolean(routeMapUpper && (alMapUpper === routeMapUpper || alMapNorm === routeMapNorm));
+      };
+      deletedAlertIds = fiscalAlerts.filter(isMatchAlert).map(al => getDocIdForCollection('fiscalAlerts', al));
+      updatedAlerts = fiscalAlerts.filter(al => !isMatchAlert(al));
       onSaveAlerts(updatedAlerts);
     }
 
-    // 6. Direct Firestore sync
+    // 6. Explicit targeted deletes (never wipes unrelated routes created on other devices)
     if (isClientFirebaseActive()) {
-      saveDirectlyToFirestore({
-        importedRoutes: updatedRoutes,
-        audits: updatedAudits,
-        carregamentos: updatedCarreg,
-        carregamentoProcesses: updatedCarreg,
-        vales: updatedVales,
-        fiscalAlerts: updatedAlerts
-      });
+      deleteDocsFromFirestore('importedRoutes', [...deletedRouteDocIds, ...deletedRouteRawIds]).catch(() => {});
+      if (deletedAuditIds.length > 0) deleteDocsFromFirestore('audits', deletedAuditIds).catch(() => {});
+      if (deletedCarregIds.length > 0) deleteDocsFromFirestore('carregamentoProcesses', deletedCarregIds).catch(() => {});
+      if (deletedValeIds.length > 0) deleteDocsFromFirestore('vales', deletedValeIds).catch(() => {});
+      if (deletedAlertIds.length > 0) deleteDocsFromFirestore('fiscalAlerts', deletedAlertIds).catch(() => {});
     }
+    fetch('/api/db/delete-routes', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ routeIds: [...deletedRouteRawIds, ...deletedRouteDocIds], routeKeys: deletedRouteKeys })
+    }).catch(() => {});
   };
 
   // Custom platform reset modal states
@@ -4332,8 +4376,8 @@ export default function FiscalView({
           matchedDriverName = candidateValues[0];
         }
 
-        // Avoid duplicate route maps in this file import
-        if (parsedRoutes.some(r => r.routeMap.trim().toUpperCase() === mapCode.trim().toUpperCase())) {
+        // Avoid duplicate route maps for the same routeDate in this file import
+        if (parsedRoutes.some(r => r.routeMap.trim().toUpperCase() === mapCode.trim().toUpperCase() && (r.routeDate || '') === (rowRouteDate || ''))) {
           continue;
         }
 
@@ -4413,16 +4457,16 @@ export default function FiscalView({
       mergedRoutes = mergedRoutes.map(r => {
         const isThisDate = r.routeDate === routeImportDate || (!r.routeDate && r.importedAt && r.importedAt.startsWith(routeImportDate));
         if (isThisDate) {
-          return { ...r, isBlitz: drawnBlitzMaps.includes(r.routeMap) };
+          const nextBlitz = drawnBlitzMaps.includes(r.routeMap);
+          if (Boolean(r.isBlitz) !== nextBlitz) {
+            return { ...r, isBlitz: nextBlitz, updatedAt: nowISO };
+          }
         }
         return r;
       });
 
       if (onSaveImportedRoutes) {
         onSaveImportedRoutes(mergedRoutes);
-      }
-      if (isClientFirebaseActive()) {
-        saveDirectlyToFirestore({ importedRoutes: mergedRoutes });
       }
 
       // Sync forecast driver names
@@ -8390,6 +8434,8 @@ export default function FiscalView({
 
   return (
     <div className="w-full px-2 sm:px-6 lg:px-8 py-4 sm:py-8" id="fiscal_view">
+      <div className={canScoreEmpilhadores && showEmpilhadorSideGuide ? 'xl:flex xl:items-start xl:gap-5' : ''}>
+        <div className="flex-1 min-w-0">
       {/* ALERTA DE MAPAS BAIXADOS PARA O FINANCEIRO (FECHAMENTO NO PROMAX) */}
       {currentUser.role === 'financeiro' && unacknowledgedBaixas.length > 0 && (
         <div className="mb-6 bg-gradient-to-r from-indigo-50 to-blue-50 border-2 border-indigo-200 rounded-2xl p-5 shadow-lg animate-fade-in">
@@ -8468,7 +8514,24 @@ export default function FiscalView({
           </p>
         </div>
         
-        <div className="flex items-center space-x-3 shrink-0 relative">
+        <div className="flex items-center space-x-2.5 shrink-0 relative flex-wrap gap-y-2">
+          {canScoreEmpilhadores && (
+            <button
+              type="button"
+              onClick={() => setShowEmpilhadorSideGuide(prev => !prev)}
+              className={`p-2.5 rounded-xl border transition-all duration-200 flex items-center space-x-2 cursor-pointer ${
+                showEmpilhadorSideGuide
+                  ? 'bg-amber-500 text-slate-950 border-amber-400 font-black shadow-md'
+                  : 'bg-slate-700 hover:bg-slate-600 text-amber-300 border-slate-600 font-bold'
+              }`}
+              title="Abrir/Ocultar Guia Lateral de Pontuação dos Empilhadores"
+            >
+              <Award className="h-4 w-4 shrink-0" />
+              <span className="font-sans text-xs">
+                {showEmpilhadorSideGuide ? 'Guia Empilhadores (Ativa)' : 'Pontuar Empilhadores'}
+              </span>
+            </button>
+          )}
           {/* NOTIFICATION BUBBLE FROM MONITORAMENTO */}
           {(() => {
             const pernoiteForecasts = returnForecasts.filter(f => isForecastActivePernoite(f, audits, importedRoutes));
@@ -8670,79 +8733,98 @@ export default function FiscalView({
                           }
                         });
 
-                        // 1. Update imported routes
-                        const updatedRoutes = (importedRoutes || []).filter(r => {
+                        // 1. Update imported routes with explicit deletion IDs/keys
+                        const shouldDeleteRoute = (r: ImportedRoute) => {
                           const rMapNorm = normalizeMapCode(r.routeMap).toUpperCase();
                           const rMapUpper = (r.routeMap || '').toUpperCase().trim();
-                          return r.routeDate !== routeImportDate && !mapsNormToDelete.has(rMapNorm) && !mapsUpperToDelete.has(rMapUpper);
-                        });
+                          return r.routeDate === routeImportDate || mapsNormToDelete.has(rMapNorm) || mapsUpperToDelete.has(rMapUpper);
+                        };
+                        const deletedRoutesList = (importedRoutes || []).filter(shouldDeleteRoute);
+                        const deletedRouteDocIds = deletedRoutesList.map(r => getDocIdForCollection('importedRoutes', r));
+                        const deletedRouteRawIds = deletedRoutesList.map(r => r.id).filter(Boolean);
+                        const deletedRouteKeys = deletedRoutesList.map(r => `${normalizeMapCode(r.routeMap).toUpperCase()}_${String(r.routeDate || '').slice(0, 10)}`);
+                        const updatedRoutes = (importedRoutes || []).filter(r => !shouldDeleteRoute(r));
                         if (onSaveImportedRoutes) {
                           onSaveImportedRoutes(updatedRoutes);
                         }
 
                         // 2. Update audits
                         let updatedAudits = audits || [];
+                        let deletedAuditIds: string[] = [];
                         if (onSaveAudits && audits) {
-                          updatedAudits = audits.filter(a => {
+                          const shouldDeleteAudit = (a: AuditSession) => {
                             const aMapNorm = normalizeMapCode(a.routeMap).toUpperCase();
                             const aMapUpper = (a.routeMap || '').toUpperCase().trim();
                             const aPlateUpper = (a.plate || '').toUpperCase().trim();
                             const isDateMatch = a.arrivalDate === routeImportDate;
                             const isMapMatch = mapsNormToDelete.has(aMapNorm) || mapsUpperToDelete.has(aMapUpper);
                             const isPlateMatch = aPlateUpper && platesToDelete.has(aPlateUpper);
-                            return !isDateMatch && !isMapMatch && !isPlateMatch;
-                          });
+                            return Boolean(isDateMatch || isMapMatch || isPlateMatch);
+                          };
+                          deletedAuditIds = audits.filter(shouldDeleteAudit).map(a => getDocIdForCollection('audits', a));
+                          updatedAudits = audits.filter(a => !shouldDeleteAudit(a));
                           onSaveAudits(updatedAudits);
                         }
 
                         // 3. Update carregamentos
                         let updatedCarreg = carregamentos || [];
+                        let deletedCarregIds: string[] = [];
                         if (onSaveCarregamentos && carregamentos) {
-                          updatedCarreg = carregamentos.filter(c => {
+                          const shouldDeleteCarreg = (c: CarregamentoProcess) => {
                             const cMapNorm = normalizeMapCode(c.routeMap).toUpperCase();
                             const cMapUpper = (c.routeMap || '').toUpperCase().trim();
                             const cPlateUpper = (c.plate || '').toUpperCase().trim();
                             const isDateMatch = c.routeDate === routeImportDate || c.createdAt?.startsWith(routeImportDate);
                             const isMapMatch = mapsNormToDelete.has(cMapNorm) || mapsUpperToDelete.has(cMapUpper);
                             const isPlateMatch = cPlateUpper && platesToDelete.has(cPlateUpper);
-                            return !isDateMatch && !isMapMatch && !isPlateMatch;
-                          });
+                            return Boolean(isDateMatch || isMapMatch || isPlateMatch);
+                          };
+                          deletedCarregIds = carregamentos.filter(shouldDeleteCarreg).map(c => getDocIdForCollection('carregamentoProcesses', c));
+                          updatedCarreg = carregamentos.filter(c => !shouldDeleteCarreg(c));
                           onSaveCarregamentos(updatedCarreg);
                         }
 
                         // 4. Update vales
                         let updatedVales = vales || [];
+                        let deletedValeIds: string[] = [];
                         if (onSaveVales && vales) {
-                          updatedVales = vales.filter(v => {
+                          const shouldDeleteVale = (v: Vale) => {
                             const vMapNorm = normalizeMapCode(v.routeMap).toUpperCase();
                             const vMapUpper = (v.routeMap || '').toUpperCase().trim();
-                            return !mapsNormToDelete.has(vMapNorm) && !mapsUpperToDelete.has(vMapUpper);
-                          });
+                            return mapsNormToDelete.has(vMapNorm) || mapsUpperToDelete.has(vMapUpper);
+                          };
+                          deletedValeIds = vales.filter(shouldDeleteVale).map(v => getDocIdForCollection('vales', v));
+                          updatedVales = vales.filter(v => !shouldDeleteVale(v));
                           onSaveVales(updatedVales);
                         }
 
                         // 5. Update fiscalAlerts
                         let updatedAlerts = fiscalAlerts || [];
+                        let deletedAlertIds: string[] = [];
                         if (onSaveAlerts && fiscalAlerts) {
-                          updatedAlerts = fiscalAlerts.filter(al => {
+                          const shouldDeleteAlert = (al: FiscalAlert) => {
                             const alMapNorm = normalizeMapCode(al.routeMap).toUpperCase();
                             const alMapUpper = (al.routeMap || '').toUpperCase().trim();
-                            return !mapsNormToDelete.has(alMapNorm) && !mapsUpperToDelete.has(alMapUpper);
-                          });
+                            return mapsNormToDelete.has(alMapNorm) || mapsUpperToDelete.has(alMapUpper);
+                          };
+                          deletedAlertIds = fiscalAlerts.filter(shouldDeleteAlert).map(al => getDocIdForCollection('fiscalAlerts', al));
+                          updatedAlerts = fiscalAlerts.filter(al => !shouldDeleteAlert(al));
                           onSaveAlerts(updatedAlerts);
                         }
 
-                        // 6. Direct Firestore sync
+                        // 6. Explicit targeted deletes in Firestore & server DB (safe for concurrent devices)
                         if (isClientFirebaseActive()) {
-                          saveDirectlyToFirestore({
-                            importedRoutes: updatedRoutes,
-                            audits: updatedAudits,
-                            carregamentos: updatedCarreg,
-                            carregamentoProcesses: updatedCarreg,
-                            vales: updatedVales,
-                            fiscalAlerts: updatedAlerts
-                          });
+                          deleteDocsFromFirestore('importedRoutes', [...deletedRouteDocIds, ...deletedRouteRawIds]).catch(() => {});
+                          if (deletedAuditIds.length > 0) deleteDocsFromFirestore('audits', deletedAuditIds).catch(() => {});
+                          if (deletedCarregIds.length > 0) deleteDocsFromFirestore('carregamentoProcesses', deletedCarregIds).catch(() => {});
+                          if (deletedValeIds.length > 0) deleteDocsFromFirestore('vales', deletedValeIds).catch(() => {});
+                          if (deletedAlertIds.length > 0) deleteDocsFromFirestore('fiscalAlerts', deletedAlertIds).catch(() => {});
                         }
+                        fetch('/api/db/delete-routes', {
+                          method: 'POST',
+                          headers: { 'Content-Type': 'application/json' },
+                          body: JSON.stringify({ routeIds: [...deletedRouteRawIds, ...deletedRouteDocIds], routeKeys: deletedRouteKeys })
+                        }).catch(() => {});
 
                         alert(`Todos os mapas, descarregamentos e auditorias da data selecionada foram excluídos.`);
                       }
@@ -9210,7 +9292,7 @@ export default function FiscalView({
                                   const selectedId = e.target.value;
                                   const updated = importedRoutes.map(r => {
                                     if (r.id === route.id) {
-                                      return { ...r, driverId: selectedId };
+                                      return { ...r, driverId: selectedId, updatedAt: new Date().toISOString() };
                                     }
                                     return r;
                                   });
@@ -9286,7 +9368,7 @@ export default function FiscalView({
                                     confirmTitle,
                                     confirmMsg,
                                     () => {
-                                      const updated = importedRoutes.map(r => r.id === route.id ? { ...r, status: 'fechado' as const } : r);
+                                      const updated = importedRoutes.map(r => r.id === route.id ? { ...r, status: 'fechado' as const, updatedAt: new Date().toISOString() } : r);
                                       if (onSaveImportedRoutes) {
                                         onSaveImportedRoutes(updated);
                                         alert(`Mapa ${route.routeMap} baixado diretamente com sucesso.`);
@@ -17107,6 +17189,25 @@ export default function FiscalView({
         </div>
       )}
 
+        </div>
+        {canScoreEmpilhadores && showEmpilhadorSideGuide && (
+          <aside className="mt-6 xl:mt-0 xl:w-[360px] shrink-0 xl:sticky xl:top-20 z-20">
+            <AssistenteEmpilhadorSideGuide
+              currentUser={currentUser}
+              users={users}
+              carregamentos={carregamentos}
+              importedRoutes={importedRoutes}
+              audits={audits}
+              fiveSEntries={fiveSEntries}
+              safetyReports={safetyReports}
+              zeroBreakDeclarations={zeroBreakDeclarations}
+              onSaveLigaData={onSaveLigaData}
+              variant="sidebar"
+              onCloseMobile={() => setShowEmpilhadorSideGuide(false)}
+            />
+          </aside>
+        )}
+      </div>
     </div>
   );
 }

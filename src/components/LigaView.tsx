@@ -36,6 +36,7 @@ import {
   ZeroBreakDeclaration
 } from '../types';
 import {
+  buildEmpilhadorAnalyticsIndex,
   calculateAnnualLigaOverview,
   calculateConferenteDailyMetrics,
   calculateEmpilhadorDailyMetrics,
@@ -52,6 +53,7 @@ import {
   resolveDailyBlitzTargetVehicles
 } from '../utils/ligaAnalytics';
 import LigaChartsSection from './LigaChartsSection';
+import AssistenteEmpilhadorSideGuide from './AssistenteEmpilhadorSideGuide';
 
 interface LigaViewProps {
   currentUser: User;
@@ -81,6 +83,7 @@ export default function LigaView({
   audits,
   importedRoutes,
   carregamentos,
+  fiveSEntries: propFiveSEntries,
   safetyReports: propSafetyReports,
   blitzEntries: propBlitzEntries,
   zeroBreakDeclarations: propZeroBreakDeclarations,
@@ -232,6 +235,24 @@ export default function LigaView({
     }
   });
 
+  const [fiveSEntries, setFiveSEntries] = useState<FiveSEntry[]>(() => {
+    if (propFiveSEntries && Array.isArray(propFiveSEntries) && propFiveSEntries.length > 0) {
+      return propFiveSEntries;
+    }
+    try {
+      const saved = localStorage.getItem('ambev_liga_5s_entries');
+      return saved ? JSON.parse(saved) : [];
+    } catch {
+      return [];
+    }
+  });
+
+  useEffect(() => {
+    if (propFiveSEntries && Array.isArray(propFiveSEntries)) {
+      setFiveSEntries(propFiveSEntries);
+    }
+  }, [propFiveSEntries]);
+
   useEffect(() => {
     if (propSafetyReports && Array.isArray(propSafetyReports)) {
       setSafetyReports(propSafetyReports);
@@ -249,6 +270,41 @@ export default function LigaView({
       setZeroBreakDeclarations(propZeroBreakDeclarations);
     }
   }, [propZeroBreakDeclarations]);
+
+  const handleCombinedLigaSave = (data: {
+    fiveSEntries?: FiveSEntry[];
+    safetyReports?: SafetyReport[];
+    blitzEntries?: BlitzRefugoEntry[];
+    zeroBreakDeclarations?: ZeroBreakDeclaration[];
+  }) => {
+    if (data.fiveSEntries !== undefined) {
+      setFiveSEntries(data.fiveSEntries);
+      try {
+        localStorage.setItem('ambev_liga_5s_entries', JSON.stringify(data.fiveSEntries));
+      } catch {}
+    }
+    if (data.safetyReports !== undefined) {
+      setSafetyReports(data.safetyReports);
+      try {
+        localStorage.setItem('ambev_liga_safety_reports', JSON.stringify(data.safetyReports));
+      } catch {}
+    }
+    if (data.blitzEntries !== undefined) {
+      setBlitzEntries(data.blitzEntries);
+      try {
+        localStorage.setItem('ambev_liga_blitz_entries', JSON.stringify(data.blitzEntries));
+      } catch {}
+    }
+    if (data.zeroBreakDeclarations !== undefined) {
+      setZeroBreakDeclarations(data.zeroBreakDeclarations);
+      try {
+        localStorage.setItem('ambev_liga_break_declarations', JSON.stringify(data.zeroBreakDeclarations));
+      } catch {}
+    }
+    if (onSaveLigaData) {
+      onSaveLigaData(data);
+    }
+  };
 
   const saveSafetyReports = (newReports: SafetyReport[]) => {
     setSafetyReports(newReports);
@@ -476,12 +532,26 @@ export default function LigaView({
   };
 
   // -------------------------------------------------------------
-  // CALCULATION ENGINE: CONFERENTE (3 METAS / 5 PTS) & EMPILHADOR (3 METAS / 5 PTS)
-  // SEM 5S
+  // CALCULATION ENGINE: CONFERENTE (3 METAS / 5 PTS — SEM 5S) & EMPILHADOR (4 METAS / 5 PTS — COM 5S EMPILHADEIRA)
   // -------------------------------------------------------------
   const dailyBlitzAlertVehicles = useMemo(
     () => resolveDailyBlitzTargetVehicles(todayStr, importedRoutes),
     [importedRoutes, todayStr]
+  );
+
+  // Pre-indexed structure per date so toggling to Empilhador or 12 months executes in < 2ms
+  const empilhadorIndex = useMemo(
+    () =>
+      buildEmpilhadorAnalyticsIndex({
+        carregamentos,
+        importedRoutes,
+        audits,
+        zeroBreakDeclarations,
+        fiveSEntries,
+        safetyReports,
+        allUsers: users
+      }),
+    [carregamentos, importedRoutes, audits, zeroBreakDeclarations, fiveSEntries, safetyReports, users]
   );
 
   const calculateDailyMetrics = (dateStr: string, userObj: User) => {
@@ -493,7 +563,10 @@ export default function LigaView({
         importedRoutes,
         zeroBreakDeclarations,
         safetyReports,
-        users
+        users,
+        fiveSEntries,
+        audits,
+        empilhadorIndex
       );
     }
 
@@ -510,7 +583,7 @@ export default function LigaView({
 
   const todayMetrics = useMemo(
     () => calculateDailyMetrics(todayStr, activeSubjectUser),
-    [todayStr, activeSubjectUser, users, audits, importedRoutes, carregamentos, zeroBreakDeclarations, safetyReports, blitzEntries]
+    [todayStr, activeSubjectUser, users, audits, importedRoutes, carregamentos, zeroBreakDeclarations, fiveSEntries, safetyReports, blitzEntries, empilhadorIndex]
   );
 
   // Last non-pernoite vehicle goal verdict for Conferente
@@ -561,7 +634,7 @@ export default function LigaView({
       }
     }
     return history;
-  }, [selectedMonth, todayStr, activeSubjectUser, audits, importedRoutes, carregamentos, zeroBreakDeclarations, safetyReports, blitzEntries]);
+  }, [selectedMonth, todayStr, activeSubjectUser, audits, importedRoutes, carregamentos, zeroBreakDeclarations, fiveSEntries, safetyReports, blitzEntries, empilhadorIndex]);
 
   const monthlyHistoryChronological = useMemo(
     () => [...monthlyHistory].reverse(),
@@ -623,8 +696,10 @@ export default function LigaView({
         safetyReports,
         blitzEntries,
         zeroBreakDeclarations,
+        fiveSEntries,
         todayStr,
-        allUsers: users
+        allUsers: users,
+        empilhadorIndex
       }),
     [
       selectedYear,
@@ -636,8 +711,10 @@ export default function LigaView({
       safetyReports,
       blitzEntries,
       zeroBreakDeclarations,
+      fiveSEntries,
       todayStr,
-      users
+      users,
+      empilhadorIndex
     ]
   );
 
@@ -652,9 +729,10 @@ export default function LigaView({
         blitzEntries,
         safetyReports,
         zeroBreakDeclarations,
+        fiveSEntries,
         allUsers: users
       }),
-    [activeSubjectUser, gestorRoleTab, audits, importedRoutes, carregamentos, blitzEntries, safetyReports, zeroBreakDeclarations, users]
+    [activeSubjectUser, gestorRoleTab, audits, importedRoutes, carregamentos, blitzEntries, safetyReports, zeroBreakDeclarations, fiveSEntries, users]
   );
 
   // Detailed Daily Diagnostics ("O que está faltando") for selectedDateStr
@@ -680,9 +758,12 @@ export default function LigaView({
       importedRoutes,
       zeroBreakDeclarations,
       safetyReports,
-      allUsers: users
+      fiveSEntries,
+      audits,
+      allUsers: users,
+      index: empilhadorIndex
     });
-  }, [isEmpilhadorRole, selectedDateStr, activeSubjectUser, carregamentos, importedRoutes, zeroBreakDeclarations, safetyReports, users]);
+  }, [isEmpilhadorRole, selectedDateStr, activeSubjectUser, carregamentos, importedRoutes, zeroBreakDeclarations, safetyReports, fiveSEntries, audits, users, empilhadorIndex]);
 
   const handleShiftSelectedDate = (deltaDays: number) => {
     const dt = new Date(`${selectedDateStr}T12:00:00`);
@@ -754,7 +835,7 @@ export default function LigaView({
     });
 
     return list.sort((a, b) => b.accumulatedPoints - a.accumulatedPoints || b.fullDays - a.fullDays);
-  }, [users, gestorRoleTab, selectedMonth, todayStr, audits, importedRoutes, carregamentos, zeroBreakDeclarations, safetyReports, blitzEntries]);
+  }, [users, gestorRoleTab, selectedMonth, todayStr, audits, importedRoutes, carregamentos, zeroBreakDeclarations, fiveSEntries, safetyReports, blitzEntries, empilhadorIndex]);
 
   // Handlers
   const handleSaveSafetyReport = () => {
@@ -890,7 +971,7 @@ export default function LigaView({
 
             <p className="text-xs md:text-sm text-slate-400 max-w-2xl">
               {isEmpilhadorRole
-                ? 'Painel exclusivo do Operador: 3 Metas diárias — EFD Descarregamento (até 22:00), Zero Quebras por Movimentação e Relatos de Segurança (5 Pontos).'
+                ? 'Painel do Operador: 4 Metas diárias — EFD Não-Pernoite até 22:00 (2 pts), Quebra por Movimentação (1 pt), 5S Empilhadeira (1 pt) e Relato de Anomalia (1 pt).'
                 : 'Painel exclusivo do Conferente: 3 Metas diárias — Acuracidade (≥95%), Aderência à Blitz e Tempo Médio de Conferência (≤15 min) (5 Pontos).'}
             </p>
           </div>
@@ -1053,13 +1134,19 @@ export default function LigaView({
               <div>
                 <div className="text-xs uppercase font-extrabold tracking-widest text-emerald-100 flex items-center space-x-1.5">
                   <CheckCircle2 className="h-4 w-4 text-white" />
-                  <span>PARABÉNS! TODAS AS 3 METAS DO DIA ATINGIDAS!</span>
+                  <span>
+                    {isEmpilhadorRole
+                      ? 'PARABÉNS! TODAS AS 4 METAS DO DIA ATINGIDAS!'
+                      : 'PARABÉNS! TODAS AS 3 METAS DO DIA ATINGIDAS!'}
+                  </span>
                 </div>
                 <div className="text-base md:text-lg font-black mt-0.5">
                   {activeSubjectUser.name}, você conquistou a pontuação máxima de 5/5 pontos na Liga DPO hoje!
                 </div>
                 <div className="text-xs text-emerald-100 mt-0.5">
-                  Todas as 3 metas operacionais do dia foram executadas com excelência auditada.
+                  {isEmpilhadorRole
+                    ? 'Todas as 4 metas operacionais do dia foram executadas e validadas.'
+                    : 'Todas as 3 metas operacionais do dia foram executadas com excelência auditada.'}
                 </div>
               </div>
             </div>
@@ -1088,17 +1175,22 @@ export default function LigaView({
                     <>
                       {!(todayMetrics as any).efdPassed && (
                         <span className="bg-rose-500/20 text-rose-300 px-2 py-0.5 rounded text-[11px] font-bold border border-rose-500/30">
-                          EFD até 22:00
+                          EFD Não-Pernoite ≤ 22:00
                         </span>
                       )}
                       {!(todayMetrics as any).zeroBreaksPassed && (
                         <span className="bg-amber-500/20 text-amber-300 px-2 py-0.5 rounded text-[11px] font-bold border border-amber-500/30">
-                          0 Quebras
+                          Quebra por Movimentação
+                        </span>
+                      )}
+                      {!(todayMetrics as any).fiveSPassed && (
+                        <span className="bg-cyan-500/20 text-cyan-300 px-2 py-0.5 rounded text-[11px] font-bold border border-cyan-500/30">
+                          5S Empilhadeira
                         </span>
                       )}
                       {!(todayMetrics as any).safetyPassed && (
                         <span className="bg-sky-500/20 text-sky-300 px-2 py-0.5 rounded text-[11px] font-bold border border-sky-500/30">
-                          Relato Segurança/Anomalia
+                          Relato de Anomalia
                         </span>
                       )}
                     </>
@@ -1212,13 +1304,36 @@ export default function LigaView({
       )}
 
       {/* ------------------------------------------------------------- */}
-      {/* 3. TODAY'S 3 GOALS GRID (SEM 5S) */}
+      {/* 2C. PAINEL DE PONTUAÇÃO RÁPIDA DA ASSISTENTE (EMPILHADORES) */}
+      {/* ------------------------------------------------------------- */}
+      {isGestorOrAdmin && isEmpilhadorRole && (
+        <AssistenteEmpilhadorSideGuide
+          currentUser={currentUser}
+          users={users}
+          carregamentos={carregamentos}
+          importedRoutes={importedRoutes}
+          audits={audits}
+          fiveSEntries={fiveSEntries}
+          safetyReports={safetyReports}
+          zeroBreakDeclarations={zeroBreakDeclarations}
+          onSaveLigaData={handleCombinedLigaSave}
+          variant="inline"
+          initialDateStr={selectedDateStr}
+        />
+      )}
+
+      {/* ------------------------------------------------------------- */}
+      {/* 3. TODAY'S GOALS GRID */}
       {/* ------------------------------------------------------------- */}
       <div>
         <div className="flex items-center justify-between mb-3">
           <h2 className="text-sm md:text-base font-black uppercase tracking-wider text-slate-800 flex items-center space-x-2">
             <Target className="h-4 w-4 text-amber-500" />
-            <span>Detalhamento das 3 Metas de Hoje ({new Date().toLocaleDateString('pt-BR')})</span>
+            <span>
+              {isEmpilhadorRole
+                ? `Detalhamento das 4 Metas de Hoje (${new Date().toLocaleDateString('pt-BR')})`
+                : `Detalhamento das 3 Metas de Hoje (${new Date().toLocaleDateString('pt-BR')})`}
+            </span>
           </h2>
           <span className="text-xs font-extrabold text-slate-500">
             Total Disponível: 5 Pontos Diários
@@ -1227,10 +1342,10 @@ export default function LigaView({
 
         {isEmpilhadorRole ? (
           // ==========================================
-          // METAS DO EMPILHADOR (3 METAS / 5 PONTOS)
+          // METAS DO EMPILHADOR (4 METAS / 5 PONTOS)
           // ==========================================
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-            {/* Meta 1: EFD (<= 22:00) - 2 Pontos */}
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+            {/* Meta 1: EFD Não-Pernoite (<= 22:00) - 2 Pontos */}
             <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm flex flex-col justify-between hover:shadow-md transition">
               <div>
                 <div className="flex items-center justify-between">
@@ -1247,13 +1362,19 @@ export default function LigaView({
                   )}
                 </div>
                 <h3 className="text-sm font-black text-slate-900 mt-2">
-                  Veículos até as 22:00
+                  Não-Pernoite até 22:00
                 </h3>
                 <p className="text-xs text-slate-500 mt-1">
-                  Descarregar todos os veículos que não estão marcados como pernoite rigorosamente até as 22:00.
+                  Se todos os veículos não marcados como pernoite forem descarregados até as 22:00, a meta é atingida.
                 </p>
                 <div className="mt-3 p-2 bg-slate-50 rounded-lg text-xs font-bold text-slate-700">
-                  Status: {(todayMetrics as any).efdPassed ? '✅ Descarregamentos Concluídos no Horário' : '⏳ Aguardando finalização dos veículos'}
+                  {(todayMetrics as any).efdPassed
+                    ? `✅ ${(todayMetrics as any).nonPernoiteUnloadedCount || (todayMetrics as any).vehiclesCount} não-pernoite concluído(s) ≤ 22h`
+                    : (todayMetrics as any).lateVehiclesCount > 0
+                      ? `✕ ${(todayMetrics as any).lateVehiclesCount} veículo(s) após 22:00`
+                      : (todayMetrics as any).nonPernoiteTotalCount > 0
+                        ? `⏳ ${(todayMetrics as any).nonPernoiteUnloadedCount}/${(todayMetrics as any).nonPernoiteTotalCount} não-pernoite desc.`
+                        : '⏳ Sem veículos não-pernoite descarregados'}
                 </div>
               </div>
               <div className="mt-3 pt-2 border-t border-slate-100 text-[11px] text-slate-400 flex items-center justify-between">
@@ -1262,61 +1383,97 @@ export default function LigaView({
               </div>
             </div>
 
-            {/* Meta 2: 0 Quebras por Movimentação - 2 Pontos */}
+            {/* Meta 2: Quebra por Movimentação - 1 Ponto */}
             <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm flex flex-col justify-between hover:shadow-md transition">
               <div>
                 <div className="flex items-center justify-between">
                   <span className="text-xxs font-black tracking-wider uppercase bg-amber-100 text-amber-800 px-2 py-0.5 rounded">
-                    Qualidade (2 Pontos)
+                    Qualidade (1 Ponto)
                   </span>
                   {(todayMetrics as any).zeroBreaksPassed ? (
                     <span className="text-xs font-black text-emerald-600 flex items-center space-x-0.5">
                       <CheckCircle2 className="h-4 w-4" />
-                      <span>+2 Pts</span>
+                      <span>+1 Pt</span>
                     </span>
                   ) : (
                     <span className="text-xs font-bold text-slate-400">0 Pts</span>
                   )}
                 </div>
                 <h3 className="text-sm font-black text-slate-900 mt-2">
-                  0 Quebras por Movimentação
+                  Quebra por Movimentação
                 </h3>
                 <p className="text-xs text-slate-500 mt-1">
-                  Houve alguma quebra ou avaria física durante a manobra no pátio ou descarregamento hoje?
+                  Avaliado pela Assistente de Armazém conforme ausência de avarias na movimentação.
                 </p>
 
-                <div className="mt-3 flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => handleDeclareZeroBreaks(false)}
-                    className={`flex-1 py-1.5 px-2 rounded-lg text-xs font-black border transition cursor-pointer text-center ${
-                      (todayMetrics as any).zeroBreaksPassed
-                        ? 'bg-emerald-600 text-white border-emerald-700 shadow-sm'
-                        : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-emerald-50 hover:text-emerald-700'
-                    }`}
-                  >
-                    ✓ Não Houve Quebras
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleDeclareZeroBreaks(true)}
-                    className={`py-1.5 px-2 rounded-lg text-xs font-bold border transition cursor-pointer text-center ${
-                      (todayMetrics as any).breakDecl?.hasBreak
-                        ? 'bg-red-600 text-white border-red-700'
-                        : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-red-50 hover:text-red-700'
-                    }`}
-                  >
-                    Houve Quebra
-                  </button>
+                <div
+                  className={`mt-3 p-2.5 rounded-lg border text-xs font-black ${
+                    (todayMetrics as any).zeroBreaksStatus === 'pontuou'
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                      : (todayMetrics as any).zeroBreaksStatus === 'nao_pontuou'
+                        ? 'bg-rose-50 border-rose-200 text-rose-800'
+                        : 'bg-slate-50 border-slate-200 text-slate-600'
+                  }`}
+                >
+                  {(todayMetrics as any).zeroBreaksStatus === 'pontuou'
+                    ? '✓ Pontuou (0 Quebras • +1 pt)'
+                    : (todayMetrics as any).zeroBreaksStatus === 'nao_pontuou'
+                      ? '✕ Não Pontuou (Houve Quebra)'
+                      : '⏳ Aguardando Assistente'}
                 </div>
               </div>
               <div className="mt-3 pt-2 border-t border-slate-100 text-[11px] text-slate-400 flex items-center justify-between">
-                <span>Declaração Operacional</span>
+                <span>{(todayMetrics as any).breakDecl?.evaluatedBy ? `Por: ${(todayMetrics as any).breakDecl.evaluatedBy}` : 'Apontamento Assistente'}</span>
                 <span className="font-extrabold text-slate-700">Meta: 0 Avarias</span>
               </div>
             </div>
 
-            {/* Meta 3: Relato de Segurança ou Anomalia - 1 Ponto */}
+            {/* Meta 3: 5S Empilhadeira - 1 Ponto */}
+            <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm flex flex-col justify-between hover:shadow-md transition">
+              <div>
+                <div className="flex items-center justify-between">
+                  <span className="text-xxs font-black tracking-wider uppercase bg-cyan-100 text-cyan-800 px-2 py-0.5 rounded">
+                    Organização (1 Ponto)
+                  </span>
+                  {(todayMetrics as any).fiveSPassed ? (
+                    <span className="text-xs font-black text-emerald-600 flex items-center space-x-0.5">
+                      <CheckCircle2 className="h-4 w-4" />
+                      <span>+1 Pt</span>
+                    </span>
+                  ) : (
+                    <span className="text-xs font-bold text-slate-400">0 Pts</span>
+                  )}
+                </div>
+                <h3 className="text-sm font-black text-slate-900 mt-2">
+                  5S Empilhadeira
+                </h3>
+                <p className="text-xs text-slate-500 mt-1">
+                  Avaliado pela Assistente de Armazém sobre limpeza, conservação e organização da empilhadeira.
+                </p>
+
+                <div
+                  className={`mt-3 p-2.5 rounded-lg border text-xs font-black ${
+                    (todayMetrics as any).fiveSStatus === 'pontuou'
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                      : (todayMetrics as any).fiveSStatus === 'nao_pontuou'
+                        ? 'bg-rose-50 border-rose-200 text-rose-800'
+                        : 'bg-slate-50 border-slate-200 text-slate-600'
+                  }`}
+                >
+                  {(todayMetrics as any).fiveSStatus === 'pontuou'
+                    ? '✓ Pontuou (+1 pt)'
+                    : (todayMetrics as any).fiveSStatus === 'nao_pontuou'
+                      ? '✕ Não Pontuou (0 pts)'
+                      : '⏳ Aguardando Assistente'}
+                </div>
+              </div>
+              <div className="mt-3 pt-2 border-t border-slate-100 text-[11px] text-slate-400 flex items-center justify-between">
+                <span>{(todayMetrics as any).fiveSEntry?.evaluatedBy ? `Por: ${(todayMetrics as any).fiveSEntry.evaluatedBy}` : 'Apontamento Assistente'}</span>
+                <span className="font-extrabold text-slate-700">Meta: 5S OK</span>
+              </div>
+            </div>
+
+            {/* Meta 4: Relato de Anomalia - 1 Ponto */}
             <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm flex flex-col justify-between hover:shadow-md transition">
               <div>
                 <div className="flex items-center justify-between">
@@ -1333,28 +1490,40 @@ export default function LigaView({
                   )}
                 </div>
                 <h3 className="text-sm font-black text-slate-900 mt-2">
-                  Relato de Segurança / Anomalia
+                  Relato de Anomalia
                 </h3>
                 <p className="text-xs text-slate-500 mt-1">
-                  Identificou quase-acidente ou anomalia de qualidade? Bata foto e descreva. 1 relato por dia pontua.
+                  Pontuado pela Assistente de Armazém ou mediante registro fotográfico de relato de anomalia.
                 </p>
 
-                <div className="mt-3 flex items-center justify-between bg-slate-50 p-2 rounded-lg border border-slate-100">
-                  <div className="text-xs font-bold text-slate-700">
-                    Contador: <span className="text-indigo-600 font-black">{(todayMetrics as any).safetyReportsCountToday} hoje</span> / {(todayMetrics as any).totalUserReports} total
-                  </div>
+                <div
+                  className={`mt-3 p-2.5 rounded-lg border text-xs font-black flex items-center justify-between gap-2 ${
+                    (todayMetrics as any).anomaliaStatus === 'pontuou'
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                      : (todayMetrics as any).anomaliaStatus === 'nao_pontuou'
+                        ? 'bg-rose-50 border-rose-200 text-rose-800'
+                        : 'bg-slate-50 border-slate-200 text-slate-600'
+                  }`}
+                >
+                  <span>
+                    {(todayMetrics as any).anomaliaStatus === 'pontuou'
+                      ? '✓ Pontuou (+1 pt)'
+                      : (todayMetrics as any).anomaliaStatus === 'nao_pontuou'
+                        ? '✕ Não Pontuou (0 pts)'
+                        : '⏳ Aguardando'}
+                  </span>
                   <button
                     type="button"
                     onClick={() => setShowSafetyModal(true)}
-                    className="bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-bold px-2 py-1 rounded shadow-sm flex items-center space-x-1 cursor-pointer"
+                    className="bg-indigo-600 hover:bg-indigo-700 text-white text-[10px] font-bold px-2 py-1 rounded shadow-sm flex items-center space-x-1 cursor-pointer shrink-0"
                   >
                     <Plus className="h-3 w-3" />
-                    <span>Novo Relato</span>
+                    <span>Foto</span>
                   </button>
                 </div>
               </div>
               <div className="mt-3 pt-2 border-t border-slate-100 text-[11px] text-slate-400 flex items-center justify-between">
-                <span>Comprovação com Foto</span>
+                <span>{(todayMetrics as any).safetyReportEntry?.evaluatedBy ? `Por: ${(todayMetrics as any).safetyReportEntry.evaluatedBy}` : 'Assistente / Foto'}</span>
                 <span className="font-extrabold text-slate-700">Meta: ≥ 1 Relato</span>
               </div>
             </div>
@@ -1693,7 +1862,9 @@ export default function LigaView({
                   <div className="p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-xs font-bold text-emerald-800 flex items-start gap-2">
                     <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0 mt-0.5" />
                     <span>
-                      Todas as 3 metas do dia foram atingidas com pontuação máxima (5/5 pts). Nenhuma pendência restante!
+                      {isEmpilhadorRole
+                        ? 'Todas as 4 metas do dia foram atingidas com pontuação máxima (5/5 pts). Nenhuma pendência restante!'
+                        : 'Todas as 3 metas do dia foram atingidas com pontuação máxima (5/5 pts). Nenhuma pendência restante!'}
                     </span>
                   </div>
                 ) : (
@@ -1711,7 +1882,7 @@ export default function LigaView({
                 )}
               </div>
 
-              <div className="lg:col-span-7 grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className={`lg:col-span-7 grid grid-cols-1 ${isEmpilhadorRole ? 'sm:grid-cols-2' : 'sm:grid-cols-3'} gap-3`}>
                 {activeDiag.goalBreakdown.map(g => (
                   <div
                     key={g.key}
@@ -2034,13 +2205,16 @@ export default function LigaView({
               <tr>
                 <th className="py-3 px-3">Data</th>
                 <th className="py-3 px-3">
-                  {isEmpilhadorRole ? 'Meta 1: EFD (≤ 22h)' : 'Meta 1: Tempo Médio (≤ 15 min)'}
+                  {isEmpilhadorRole ? 'Meta 1: EFD Não-Pernoite (≤ 22h)' : 'Meta 1: Tempo Médio (≤ 15 min)'}
                 </th>
                 <th className="py-3 px-3">
-                  {isEmpilhadorRole ? 'Meta 2: 0 Quebras' : 'Meta 2: Acuracidade (≥ 95%)'}
+                  {isEmpilhadorRole ? 'Meta 2: Quebra Mov.' : 'Meta 2: Acuracidade (≥ 95%)'}
                 </th>
+                {isEmpilhadorRole && (
+                  <th className="py-3 px-3">Meta 3: 5S Empilhadeira</th>
+                )}
                 <th className="py-3 px-3">
-                  {isEmpilhadorRole ? 'Meta 3: Relato Anomalia' : 'Meta 3: Aderência à Blitz'}
+                  {isEmpilhadorRole ? 'Meta 4: Relato Anomalia' : 'Meta 3: Aderência à Blitz'}
                 </th>
                 <th className="py-3 px-3 text-center">Pontos do Dia</th>
                 <th className="py-3 px-3 text-center">Status DPO</th>
@@ -2107,12 +2281,14 @@ export default function LigaView({
                       {isEmpilhadorRole ? (
                         <div>
                           {(day as any).zeroBreaksPassed ? (
-                            <span className="text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded text-[11px] font-extrabold flex items-center space-x-0.5">
+                            <span className="text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded text-[11px] font-extrabold inline-flex items-center space-x-0.5">
                               <Check className="h-3 w-3" />
-                              <span>2 pts (Zero Quebras)</span>
+                              <span>1 pt (Pontuou)</span>
                             </span>
                           ) : (
-                            <span className="text-slate-400 text-[11px]">0 pts</span>
+                            <span className="text-slate-400 text-[11px]">
+                              {(day as any).zeroBreaksStatus === 'nao_pontuou' ? '0 pts (Não pontuou)' : '0 pts'}
+                            </span>
                           )}
                         </div>
                       ) : (
@@ -2131,17 +2307,35 @@ export default function LigaView({
                       )}
                     </td>
 
-                    {/* Meta 3 */}
+                    {/* Meta 3 Empilhador: 5S Empilhadeira */}
+                    {isEmpilhadorRole && (
+                      <td className="py-2.5 px-3">
+                        {(day as any).fiveSPassed ? (
+                          <span className="text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded text-[11px] font-extrabold inline-flex items-center space-x-0.5">
+                            <Check className="h-3 w-3" />
+                            <span>1 pt (Pontuou)</span>
+                          </span>
+                        ) : (
+                          <span className="text-slate-400 text-[11px]">
+                            {(day as any).fiveSStatus === 'nao_pontuou' ? '0 pts (Não pontuou)' : '0 pts'}
+                          </span>
+                        )}
+                      </td>
+                    )}
+
+                    {/* Meta 3 Conferente / Meta 4 Empilhador */}
                     <td className="py-2.5 px-3">
                       {isEmpilhadorRole ? (
                         <div>
                           {(day as any).safetyPassed ? (
-                            <span className="text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded text-[11px] font-extrabold flex items-center space-x-0.5">
+                            <span className="text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded text-[11px] font-extrabold inline-flex items-center space-x-0.5">
                               <Check className="h-3 w-3" />
-                              <span>1 pt ({(day as any).safetyReportsCountToday} relato)</span>
+                              <span>1 pt (Pontuou)</span>
                             </span>
                           ) : (
-                            <span className="text-slate-400 text-[11px]">0 pts</span>
+                            <span className="text-slate-400 text-[11px]">
+                              {(day as any).anomaliaStatus === 'nao_pontuou' ? '0 pts (Não pontuou)' : '0 pts'}
+                            </span>
                           )}
                         </div>
                       ) : (
@@ -2216,7 +2410,9 @@ export default function LigaView({
               </h2>
               <p className="text-xs text-slate-500">
                 {isGestorOrAdmin
-                  ? 'Classificação dos colaboradores por pontuação acumulada nas 3 metas DPO (sem 5S).'
+                  ? isEmpilhadorRole
+                    ? 'Classificação dos operadores por pontuação acumulada nas 4 metas DPO.'
+                    : 'Classificação dos colaboradores por pontuação acumulada nas 3 metas DPO (sem 5S).'
                   : 'Acompanhe a sua colocação e pontuação no ranking geral dos empilhadores.'}
               </p>
             </div>

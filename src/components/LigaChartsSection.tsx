@@ -56,12 +56,14 @@ export default function LigaChartsSection({
     let p1 = 0;
     let p2 = 0;
     let p3 = 0;
+    let p4 = 0;
 
     activeDays.forEach(d => {
       if (d.userRole === 'empilhador') {
         if (d.efdPassed) p1++;
         if (d.zeroBreaksPassed) p2++;
-        if (d.safetyPassed) p3++;
+        if (d.fiveSPassed) p3++;
+        if (d.safetyPassed) p4++;
       } else {
         if (d.avgTimePassed) p1++;
         if (d.accuracyPassed) p2++;
@@ -77,23 +79,30 @@ export default function LigaChartsSection({
         ? [
             {
               key: 'p1',
-              label: 'EFD até 22:00 (2 pts)',
+              label: 'EFD Não-Pernoite ≤ 22:00 (2 pts)',
               count: p1,
               rate: pct(p1),
               barClass: 'bg-blue-600'
             },
             {
               key: 'p2',
-              label: 'Zero Quebras (2 pts)',
+              label: 'Quebra por Movimentação (1 pt)',
               count: p2,
               rate: pct(p2),
               barClass: 'bg-emerald-600'
             },
             {
               key: 'p3',
-              label: 'Relato Segurança (1 pt)',
+              label: '5S Empilhadeira (1 pt)',
               count: p3,
               rate: pct(p3),
+              barClass: 'bg-cyan-600'
+            },
+            {
+              key: 'p4',
+              label: 'Relato de Anomalia (1 pt)',
+              count: p4,
+              rate: pct(p4),
               barClass: 'bg-indigo-600'
             }
           ]
@@ -392,8 +401,12 @@ export default function LigaChartsSection({
               </div>
 
               <div className="mt-4 pt-3 border-t border-slate-100 flex items-center justify-between text-[11px] text-slate-500">
-                <span>Regra DPO: 3 metas (máx. 5 pts/dia)</span>
-                <span className="font-extrabold text-slate-700">Sem 5S</span>
+                <span>
+                  {isEmpilhador ? 'Regra DPO: 4 metas (máx. 5 pts/dia)' : 'Regra DPO: 3 metas (máx. 5 pts/dia)'}
+                </span>
+                <span className="font-extrabold text-slate-700">
+                  {isEmpilhador ? 'Inclui 5S Empilhadeira' : 'Sem 5S'}
+                </span>
               </div>
             </div>
           </div>
@@ -662,7 +675,7 @@ export default function LigaChartsSection({
           )}
 
           {isEmpilhador && (
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
               {(() => {
                 const empDays = monthlyHistoryChronological.filter(
                   (d): d is EmpilhadorDailyMetrics => d.userRole === 'empilhador'
@@ -680,20 +693,27 @@ export default function LigaChartsSection({
                       </div>
                     </div>
                     <div className="border border-slate-200 rounded-xl p-3.5 bg-slate-50/70">
-                      <div className="text-[10px] font-extrabold uppercase text-slate-500">Dias com Zero Quebras</div>
+                      <div className="text-[10px] font-extrabold uppercase text-slate-500">Quebra por Movimentação</div>
                       <div className="text-xl font-black text-emerald-700 mt-0.5 tabular-nums">
-                        {pillarStats.items[1].count} <span className="text-xs text-slate-500">/ {pillarStats.totalActive} dias</span>
+                        {pillarStats.items[1]?.count || 0} <span className="text-xs text-slate-500">/ {pillarStats.totalActive} dias</span>
                       </div>
-                      <div className="text-[11px] text-slate-500 mt-0.5 tabular-nums">{pillarStats.items[1].rate}% de conformidade</div>
+                      <div className="text-[11px] text-slate-500 mt-0.5 tabular-nums">{pillarStats.items[1]?.rate || 0}% de conformidade</div>
+                    </div>
+                    <div className="border border-slate-200 rounded-xl p-3.5 bg-slate-50/70">
+                      <div className="text-[10px] font-extrabold uppercase text-slate-500">5S Empilhadeira</div>
+                      <div className="text-xl font-black text-cyan-700 mt-0.5 tabular-nums">
+                        {pillarStats.items[2]?.count || 0} <span className="text-xs text-slate-500">/ {pillarStats.totalActive} dias</span>
+                      </div>
+                      <div className="text-[11px] text-slate-500 mt-0.5 tabular-nums">{pillarStats.items[2]?.rate || 0}% pontuado</div>
                     </div>
                     <div className="border border-slate-200 rounded-xl p-3.5 bg-slate-50/70">
                       <div className="text-[10px] font-extrabold uppercase text-slate-500 flex items-center gap-1">
                         <Shield className="h-3 w-3 text-indigo-600" />
-                        <span>Relatos de Segurança no Mês</span>
+                        <span>Relatos de Anomalia no Mês</span>
                       </div>
                       <div className="text-xl font-black text-indigo-700 mt-0.5 tabular-nums">{totalReports}</div>
                       <div className="text-[11px] text-slate-500 mt-0.5 tabular-nums">
-                        {pillarStats.items[2].count} dia(s) com relato enviado
+                        {pillarStats.items[3]?.count || 0} dia(s) pontuado(s)
                       </div>
                     </div>
                   </>
@@ -873,7 +893,8 @@ export default function LigaChartsSection({
                     <>
                       <th className="py-2.5 px-3 text-center">Veículos</th>
                       <th className="py-2.5 px-3 text-center">EFD OK</th>
-                      <th className="py-2.5 px-3 text-center">Relatos</th>
+                      <th className="py-2.5 px-3 text-center">5S Emp.</th>
+                      <th className="py-2.5 px-3 text-center">Anomalias</th>
                     </>
                   )}
                 </tr>
@@ -942,7 +963,12 @@ export default function LigaChartsSection({
                           <td className="py-2.5 px-3 text-center">
                             {m.operationalDays > 0 ? `${m.pillar1PassedDays}/${m.operationalDays}` : '—'}
                           </td>
-                          <td className="py-2.5 px-3 text-center">{m.safetyReportsCount}</td>
+                          <td className="py-2.5 px-3 text-center">
+                            {m.operationalDays > 0 ? `${m.pillar3PassedDays}/${m.operationalDays}` : '—'}
+                          </td>
+                          <td className="py-2.5 px-3 text-center">
+                            {m.operationalDays > 0 ? `${m.pillar4PassedDays ?? 0}/${m.operationalDays}` : '—'}
+                          </td>
                         </>
                       )}
                     </tr>

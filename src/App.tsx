@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import { User, Driver, Vehicle, Product, ActiveAsset, AuditSession, ReturnForecast, FiscalAlert, ImportedRoute, Vale, Empilhador, CarregamentoProcess, ControleSobraItem, FiveSEntry, SafetyReport, BlitzRefugoEntry, ZeroBreakDeclaration, normalizeMapCode } from './types';
 import { DEFAULT_PRODUCTS, DEFAULT_USERS, DEFAULT_EMPILHADORES, DEFAULT_CARREGAMENTOS, deduplicateUsersComprehensive } from './data';
 import { ImageDB } from './imageDb';
-import { isClientFirebaseActive, fetchDirectlyFromFirestore, saveDirectlyToFirestore, deleteDocFromFirestore, subscribeToFirestore, getClientAuthError, getIsFirestoreQuotaExceeded, setFirestoreQuotaExceeded, getActiveFirebaseConfig, switchActiveFirebaseConfig, forceReconnect, getLastSuccessfulSyncTime } from './clientFirebase';
+import { isClientFirebaseActive, fetchDirectlyFromFirestore, fetchCollectionsFromFirestore, saveDirectlyToFirestore, deleteDocFromFirestore, subscribeToFirestore, getClientAuthError, getIsFirestoreQuotaExceeded, setFirestoreQuotaExceeded, getActiveFirebaseConfig, switchActiveFirebaseConfig, forceReconnect, getLastSuccessfulSyncTime, getLastCollectionSyncTime } from './clientFirebase';
 import { fetchAndMergeClientRecoverySources, mergeHistoricalDbDatasets, mergeIncrementalDbUpdate } from './utils/retroactiveRecovery';
 import Header from './components/Header';
 import ConferenteView from './components/ConferenteView';
@@ -93,6 +93,7 @@ export default function App() {
   const auditsRef = useRef<AuditSession[]>(audits);
   const importedRoutesRef = useRef<ImportedRoute[]>(importedRoutes);
   const driversRef = useRef<Driver[]>(drivers);
+  const hasReceivedRemoteRoutesRef = useRef<boolean>(false);
   useEffect(() => { auditsRef.current = audits; }, [audits]);
   useEffect(() => { importedRoutesRef.current = importedRoutes; }, [importedRoutes]);
   useEffect(() => { driversRef.current = drivers; }, [drivers]);
@@ -234,12 +235,22 @@ export default function App() {
       }
       if (document.visibilityState === 'visible') {
         const hiddenDurationMs = lastHiddenAt > 0 ? Date.now() - lastHiddenAt : 0;
-        if (hiddenDurationMs >= 180000) {
-          console.log('[App] App voltou ao primeiro plano após longa pausa - verificando conexão em tempo real com Firestore...');
+        if (hiddenDurationMs >= 15000) {
+          console.log('[App] App voltou ao primeiro plano - reconectando ouvintes em tempo real com Firestore...');
           forceReconnect();
         }
-        if (!isClientFirebaseActive()) {
-          fetch('/api/db')
+        if (isClientFirebaseActive()) {
+          if (hiddenDurationMs >= 5000) {
+            fetchCollectionsFromFirestore(['importedRoutes', 'audits', 'returnForecasts'])
+              .then((partial) => {
+                if (partial) {
+                  applyDirectDbRef.current(partial);
+                }
+              })
+              .catch(() => {});
+          }
+        } else {
+          fetch('/api/db', { cache: 'no-store' })
             .then(res => res.ok ? res.json() : null)
             .then(data => {
               if (data?.success && data?.db) {
@@ -465,7 +476,7 @@ export default function App() {
     safetyReports?: SafetyReport[];
     blitzEntries?: BlitzRefugoEntry[];
     zeroBreakDeclarations?: ZeroBreakDeclaration[];
-  }) => {
+  }, immediate: boolean = false) => {
     const writeNow = Date.now();
     lastWriteTime.current = writeNow;
     if ((updates.audits && updates.audits.length > 0) || (updates.importedRoutes && updates.importedRoutes.length > 0)) {
@@ -486,9 +497,10 @@ export default function App() {
 
     if (pushTimeoutRef.current) {
       clearTimeout(pushTimeoutRef.current);
+      pushTimeoutRef.current = null;
     }
 
-    pushTimeoutRef.current = setTimeout(async () => {
+    const flushNow = async () => {
       const payload = { ...pendingUpdatesRef.current };
       pendingUpdatesRef.current = {};
       pushTimeoutRef.current = null;
@@ -501,7 +513,7 @@ export default function App() {
 
       if (isClientFirebaseActive()) {
         const [fsRes, srvRes] = await Promise.all([
-          saveDirectlyToFirestore(payload).catch((err) => {
+          saveDirectlyToFirestore(payload, false, false).catch((err) => {
             console.warn('[ClientFirebase] Erro ao sincronizar diretamente com o Firestore:', err);
             return false;
           }),
@@ -526,7 +538,13 @@ export default function App() {
           console.warn('[AppSync] Falha ao sincronizar alterações com o servidor. Fila local preservada.');
         }
       }
-    }, 300);
+    };
+
+    if (immediate) {
+      flushNow();
+    } else {
+      pushTimeoutRef.current = setTimeout(flushNow, 300);
+    }
   };
 
   // Helper to repair missing, broken or misaligned product descriptions
@@ -1021,6 +1039,9 @@ export default function App() {
 
     // Smart Merge Imported Routes using fresh auditsRef
     if (db.importedRoutes !== undefined && !isKeyLockedLocally('importedRoutes')) {
+      if (Array.isArray(db.importedRoutes) && db.importedRoutes.length > 0) {
+        hasReceivedRemoteRoutesRef.current = true;
+      }
       const remoteCleaned = cleanImportedRoutes(db.importedRoutes, activeAudits);
       importedRoutesRef.current = remoteCleaned;
       setImportedRoutes(remoteCleaned);
@@ -1130,6 +1151,32 @@ export default function App() {
     }
   };
 
+  // Fast targeted refresh for Conferente/Fiscal maps & conferences (pulls directly from Firestore or server)
+  const handleRefreshMaps = async () => {
+    try {
+      if (isClientFirebaseActive() && !clientPermissionDenied) {
+        const lastRoutesSync = getLastCollectionSyncTime('importedRoutes');
+        if (lastRoutesSync === 0 || Date.now() - lastRoutesSync > 20000) {
+          forceReconnect();
+        }
+        const partial = await fetchCollectionsFromFirestore(['importedRoutes', 'audits', 'returnForecasts', 'carregamentoProcesses']);
+        if (partial) {
+          // Unlock local debounce briefly so explicit manual refresh always applies remote truth
+          delete lastWriteByKeyRef.current['importedRoutes'];
+          delete lastWriteByKeyRef.current['audits'];
+          if (Array.isArray(partial.importedRoutes)) {
+            hasReceivedRemoteRoutesRef.current = true;
+          }
+          applyDirectDb(partial);
+          return;
+        }
+      }
+      await handleForceSyncServer();
+    } catch (err) {
+      console.warn('Error refreshing maps:', err);
+    }
+  };
+
   // Establish direct Firestore / server synchronization on mount
   useEffect(() => {
     // Limpa imediatamente qualquer cache legado de banco local
@@ -1234,10 +1281,14 @@ export default function App() {
           if (
             localStorage.getItem('logiroute_explicit_reset') !== 'true' &&
             Array.isArray(safeDb.importedRoutes) &&
-            importedRoutesRef.current.length > safeDb.importedRoutes.length
+            safeDb.importedRoutes.length === 0 &&
+            importedRoutesRef.current.length > 0 &&
+            !hasReceivedRemoteRoutesRef.current
           ) {
-            const { db: merged } = mergeHistoricalDbDatasets(safeDb, { importedRoutes: importedRoutesRef.current });
-            safeDb.importedRoutes = merged.importedRoutes;
+            // Only protect pre-loaded baseline while Firestore collection is still completely unmigrated/empty
+            delete safeDb.importedRoutes;
+          } else if (Array.isArray(safeDb.importedRoutes) && safeDb.importedRoutes.length > 0) {
+            hasReceivedRemoteRoutesRef.current = true;
           }
 
           Object.keys(safeDb).forEach((key) => {
@@ -1347,18 +1398,28 @@ export default function App() {
               }
 
               // When Client Firebase is actively syncing cleanly, let Firestore be the primary stream;
-              // otherwise allow Express SSE updates to synchronize multi-device state in real time.
-              const fsFresh =
-                isClientFirebaseActive() &&
-                !clientPermissionDenied &&
-                getLastSuccessfulSyncTime() > 0 &&
-                Date.now() - getLastSuccessfulSyncTime() < 20000;
-              if (fsFresh) {
+              // if importedRoutes or audits listener specifically stalled (>20s), still accept fresh SSE updates for them.
+              const nowTs = Date.now();
+              const fsActive = isClientFirebaseActive() && !clientPermissionDenied;
+              const fsGlobalFresh = fsActive && getLastSuccessfulSyncTime() > 0 && nowTs - getLastSuccessfulSyncTime() < 20000;
+              const fsRoutesFresh = fsActive && getLastCollectionSyncTime('importedRoutes') > 0 && nowTs - getLastCollectionSyncTime('importedRoutes') < 20000;
+              const fsAuditsFresh = fsActive && getLastCollectionSyncTime('audits') > 0 && nowTs - getLastCollectionSyncTime('audits') < 20000;
+
+              if (Date.now() - lastWriteTime.current < 1500) {
                 return;
               }
 
-              // Skip applying updates if there was a recent local write on this client to avoid race conditions
-              if (Date.now() - lastWriteTime.current < 1500) {
+              if (fsGlobalFresh) {
+                const staleFallback: Record<string, any> = {};
+                if (!fsRoutesFresh && Array.isArray(db.importedRoutes)) {
+                  staleFallback.importedRoutes = db.importedRoutes;
+                }
+                if (!fsAuditsFresh && Array.isArray(db.audits)) {
+                  staleFallback.audits = db.audits;
+                }
+                if (Object.keys(staleFallback).length > 0) {
+                  applyDirectDb(staleFallback);
+                }
                 return;
               }
 
@@ -1611,7 +1672,7 @@ export default function App() {
     const cleaned = cleanImportedRoutes(updatedRoutes, auditsRef.current);
     importedRoutesRef.current = cleaned;
     setImportedRoutes(cleaned);
-    pushDatabaseToServer({ importedRoutes: cleaned });
+    pushDatabaseToServer({ importedRoutes: cleaned }, true);
   };
 
   const handleSaveVales = (newVales: Vale[]) => {
@@ -1934,6 +1995,10 @@ export default function App() {
             drivers={drivers}
             products={products}
             activeAssets={activeAssets}
+            users={users}
+            fiveSEntries={fiveSEntries}
+            safetyReports={safetyReports}
+            zeroBreakDeclarations={zeroBreakDeclarations}
             onNavigateTab={(tab: string) => setActiveTab(tab)}
           />
         )}
@@ -1961,6 +2026,7 @@ export default function App() {
             empilhadores={empilhadores}
             onSaveEmpilhadores={handleSaveEmpilhadores}
             blitzEntries={blitzEntries}
+            onRefreshMaps={handleRefreshMaps}
             onNavigateTab={(tab: string) => setActiveTab(tab)}
           />
         )}
@@ -1990,6 +2056,10 @@ export default function App() {
             onResetPlatformData={handleResetPlatformData}
             returnForecasts={returnForecasts}
             onSaveForecasts={handleSaveForecasts}
+            fiveSEntries={fiveSEntries}
+            safetyReports={safetyReports}
+            zeroBreakDeclarations={zeroBreakDeclarations}
+            onSaveLigaData={handleSaveLigaData}
           />
         )}
 
@@ -2032,6 +2102,10 @@ export default function App() {
             onResetPlatformData={handleResetPlatformData}
             returnForecasts={returnForecasts}
             onSaveForecasts={handleSaveForecasts}
+            fiveSEntries={fiveSEntries}
+            safetyReports={safetyReports}
+            zeroBreakDeclarations={zeroBreakDeclarations}
+            onSaveLigaData={handleSaveLigaData}
           />
         )}
 
@@ -2206,6 +2280,7 @@ export default function App() {
               empilhadores={empilhadores}
               onSaveEmpilhadores={handleSaveEmpilhadores}
               blitzEntries={blitzEntries}
+              onRefreshMaps={handleRefreshMaps}
               onNavigateTab={(tab: string) => setActiveTab(tab)}
             />
           ) : currentUser.role === 'empilhador' ? (
@@ -2227,6 +2302,10 @@ export default function App() {
               drivers={drivers}
               products={products}
               activeAssets={activeAssets}
+              users={users}
+              fiveSEntries={fiveSEntries}
+              safetyReports={safetyReports}
+              zeroBreakDeclarations={zeroBreakDeclarations}
               onNavigateTab={(tab: string) => setActiveTab(tab)}
             />
           ) : currentUser.role === 'monitoramento' ? (
@@ -2295,6 +2374,10 @@ export default function App() {
               onResetPlatformData={handleResetPlatformData}
               returnForecasts={returnForecasts}
               onSaveForecasts={handleSaveForecasts}
+              fiveSEntries={fiveSEntries}
+              safetyReports={safetyReports}
+              zeroBreakDeclarations={zeroBreakDeclarations}
+              onSaveLigaData={handleSaveLigaData}
             />
           )
         )}
