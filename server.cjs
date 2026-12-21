@@ -973,7 +973,24 @@ async function startServer() {
       }
       currentDb = nextDb;
       saveDatabaseToFile();
-      broadcastSSEUpdate({ db: currentDb });
+      if (db._explicitlyReset === true) {
+        broadcastSSEUpdate({ db: currentDb });
+      } else {
+        const partialBroadcast = {};
+        Object.keys(db).forEach((k) => {
+          if (k === "_explicitlyReset" || k === "_deletedRouteIds" || k === "_deletedRouteKeys") return;
+          if (k === "carregamentos" && currentDb.carregamentoProcesses !== void 0) {
+            partialBroadcast.carregamentoProcesses = currentDb.carregamentoProcesses;
+            return;
+          }
+          if (currentDb[k] !== void 0) {
+            partialBroadcast[k] = currentDb[k];
+          }
+        });
+        if (Object.keys(partialBroadcast).length > 0) {
+          broadcastSSEUpdate({ db: partialBroadcast, partial: true });
+        }
+      }
       res.json({ success: true, db: currentDb });
     } else {
       res.status(400).json({ success: false, error: "Invalid db payload" });
@@ -1018,7 +1035,9 @@ async function startServer() {
 `);
     const heartbeat = setInterval(() => {
       try {
-        res.write(": heartbeat\n\n");
+        res.write(`data: ${JSON.stringify({ type: "heartbeat", ts: Date.now() })}
+
+`);
       } catch (e) {
         clearInterval(heartbeat);
         sseClients.delete(res);
