@@ -404,6 +404,10 @@ function mergeIncrementalDbUpdate(currentRaw = {}, incomingRaw = {}) {
     });
     nextDb.audits = Array.from(resultMap.values());
   }
+  const deletedRouteIds = Array.isArray(incomingRaw._deletedRouteIds) ? new Set(incomingRaw._deletedRouteIds.map((v) => String(v || "").trim())) : null;
+  const deletedRouteKeys = Array.isArray(incomingRaw._deletedRouteKeys) ? new Set(incomingRaw._deletedRouteKeys.map((v) => String(v || "").trim().toUpperCase())) : null;
+  delete nextDb._deletedRouteIds;
+  delete nextDb._deletedRouteKeys;
   if (Array.isArray(incomingRaw.importedRoutes)) {
     const existingRoutes = Array.isArray(currentRaw.importedRoutes) ? currentRaw.importedRoutes : [];
     const incomingRoutes = incomingRaw.importedRoutes.filter(Boolean);
@@ -411,7 +415,10 @@ function mergeIncrementalDbUpdate(currentRaw = {}, incomingRaw = {}) {
     const getRouteKey = (r) => `${normalizeMapCode(r.routeMap || "").toUpperCase()}_${String(r.routeDate || "").slice(0, 10)}`;
     existingRoutes.forEach((r) => {
       const k = getRouteKey(r);
-      if (k !== "_") routeMapByKey.set(k, r);
+      if (k === "_") return;
+      if (deletedRouteIds && r.id && deletedRouteIds.has(String(r.id).trim())) return;
+      if (deletedRouteKeys && deletedRouteKeys.has(k.toUpperCase())) return;
+      routeMapByKey.set(k, r);
     });
     incomingRoutes.forEach((inc) => {
       const k = getRouteKey(inc);
@@ -425,11 +432,25 @@ function mergeIncrementalDbUpdate(currentRaw = {}, incomingRaw = {}) {
       const incRank = getRouteStatusRank(inc.status);
       const exUp = ex.updatedAt || ex.importedAt || "";
       const incUp = inc.updatedAt || inc.importedAt || "";
-      if (incRank > exRank || incRank === exRank && (!exUp || incUp >= exUp)) {
-        routeMapByKey.set(k, inc);
+      if (incRank > exRank || incUp && exUp && incUp > exUp || incRank === exRank && (!exUp || incUp >= exUp)) {
+        routeMapByKey.set(k, {
+          ...ex,
+          ...inc,
+          // Keep higher status unless incoming explicitly carries a newer timestamp for the transition
+          status: incRank >= exRank || incUp && exUp && incUp > exUp ? inc.status : ex.status
+        });
       }
     });
     nextDb.importedRoutes = Array.from(routeMapByKey.values());
+  } else if (deletedRouteIds || deletedRouteKeys) {
+    const existingRoutes = Array.isArray(currentRaw.importedRoutes) ? currentRaw.importedRoutes : [];
+    nextDb.importedRoutes = existingRoutes.filter((r) => {
+      if (!r) return false;
+      const k = `${normalizeMapCode(r.routeMap || "").toUpperCase()}_${String(r.routeDate || "").slice(0, 10)}`.toUpperCase();
+      if (deletedRouteIds && r.id && deletedRouteIds.has(String(r.id).trim())) return false;
+      if (deletedRouteKeys && deletedRouteKeys.has(k)) return false;
+      return true;
+    });
   }
   const collaborativeKeys = [
     "fiscalAlerts",
@@ -957,6 +978,25 @@ async function startServer() {
     } else {
       res.status(400).json({ success: false, error: "Invalid db payload" });
     }
+  });
+  app.post("/api/db/delete-routes", (req, res) => {
+    const { routeIds, routeKeys } = req.body || {};
+    const idSet = new Set(Array.isArray(routeIds) ? routeIds.map((v) => String(v || "").trim()).filter(Boolean) : []);
+    const keySet = new Set(Array.isArray(routeKeys) ? routeKeys.map((v) => String(v || "").trim().toUpperCase()).filter(Boolean) : []);
+    if (Array.isArray(currentDb.importedRoutes) && (idSet.size > 0 || keySet.size > 0)) {
+      currentDb.importedRoutes = currentDb.importedRoutes.filter((r) => {
+        if (!r) return false;
+        const normMap = String(r.routeMap || "").trim().replace(/^0+/, "").toUpperCase();
+        const rDate = String(r.routeDate || "").slice(0, 10);
+        const key = `${normMap}_${rDate}`;
+        if (r.id && idSet.has(String(r.id).trim())) return false;
+        if (keySet.has(key)) return false;
+        return true;
+      });
+      saveDatabaseToFile();
+      broadcastSSEUpdate({ db: { importedRoutes: currentDb.importedRoutes } });
+    }
+    return res.json({ success: true, importedRoutes: currentDb.importedRoutes || [] });
   });
   app.post("/api/recover-historical", (req, res) => {
     try {
