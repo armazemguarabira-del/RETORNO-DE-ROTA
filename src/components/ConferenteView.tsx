@@ -176,6 +176,7 @@ interface ConferenteViewProps {
   blitzEntries?: BlitzRefugoEntry[];
   onNavigateTab?: (tab: string) => void;
   onRefreshMaps?: () => Promise<void>;
+  onCleanCache?: () => Promise<void>;
   onSubmitAuditBundle?: (bundle: {
     audits: AuditSession[];
     alerts?: FiscalAlert[];
@@ -294,6 +295,7 @@ export default function ConferenteView({
   blitzEntries = [],
   onNavigateTab,
   onRefreshMaps,
+  onCleanCache,
   onSubmitAuditBundle
 }: ConferenteViewProps) {
   const registeredMotoristas = useMemo(
@@ -322,6 +324,7 @@ export default function ConferenteView({
   const [inlineAssignHelperId, setInlineAssignHelperId] = useState('');
   const [isFinishingAudit, setIsFinishingAudit] = useState(false);
   const [isRefreshingMaps, setIsRefreshingMaps] = useState(false);
+  const [isCleaningCache, setIsCleaningCache] = useState(false);
   const handleRefreshMapsClick = async () => {
     if (!onRefreshMaps || isRefreshingMaps) return;
     setIsRefreshingMaps(true);
@@ -329,6 +332,15 @@ export default function ConferenteView({
       await onRefreshMaps();
     } finally {
       setIsRefreshingMaps(false);
+    }
+  };
+  const handleCleanCacheClick = async () => {
+    if (!onCleanCache || isCleaningCache) return;
+    setIsCleaningCache(true);
+    try {
+      await onCleanCache();
+    } finally {
+      setIsCleaningCache(false);
     }
   };
   const isMobileViewport = useIsMobileViewport();
@@ -4538,6 +4550,17 @@ export default function ConferenteView({
                           <span>{isRefreshingMaps ? 'Atualizando...' : 'Atualizar'}</span>
                         </button>
                       )}
+                      {onCleanCache && (
+                        <button
+                          type="button"
+                          onClick={handleCleanCacheClick}
+                          disabled={isCleaningCache}
+                          className="inline-flex items-center gap-1 text-[10px] font-bold text-indigo-700 hover:text-indigo-800 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 px-2 py-1 rounded-md transition cursor-pointer disabled:opacity-60"
+                          title="Limpar cache do celular sem sair do login e recarregar os mapas atualizados"
+                        >
+                          <span>{isCleaningCache ? 'Limpando...' : 'Limpar Cache'}</span>
+                        </button>
+                      )}
                     </div>
                   </div>
                   {isMobileViewport && openRoutesList.length > 0 && !mobileUnifyMode && selectedRoutesForUnify.length === 0 && (
@@ -4550,17 +4573,29 @@ export default function ConferenteView({
                 {openRoutesList.length === 0 ? (
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 bg-white border border-dashed border-slate-200 rounded-lg px-3 py-3 text-xs text-slate-500">
                     <span>Nenhum mapa em aberto recebido até o momento.</span>
-                    {onRefreshMaps && (
-                      <button
-                        type="button"
-                        onClick={handleRefreshMapsClick}
-                        disabled={isRefreshingMaps}
-                        className="inline-flex items-center justify-center gap-1.5 text-[11px] font-bold text-amber-700 bg-amber-50 hover:bg-amber-100 border border-amber-200 px-2.5 py-1.5 rounded-md transition cursor-pointer disabled:opacity-60 shrink-0"
-                      >
-                        <RefreshCw className={`h-3 w-3 ${isRefreshingMaps ? 'animate-spin' : ''}`} />
-                        <span>{isRefreshingMaps ? 'Buscando mapas...' : 'Atualizar Mapas'}</span>
-                      </button>
-                    )}
+                    <div className="flex items-center gap-2 shrink-0">
+                      {onRefreshMaps && (
+                        <button
+                          type="button"
+                          onClick={handleRefreshMapsClick}
+                          disabled={isRefreshingMaps}
+                          className="inline-flex items-center justify-center gap-1.5 text-[11px] font-bold text-amber-700 bg-amber-50 hover:bg-amber-100 border border-amber-200 px-2.5 py-1.5 rounded-md transition cursor-pointer disabled:opacity-60"
+                        >
+                          <RefreshCw className={`h-3 w-3 ${isRefreshingMaps ? 'animate-spin' : ''}`} />
+                          <span>{isRefreshingMaps ? 'Buscando mapas...' : 'Atualizar Mapas'}</span>
+                        </button>
+                      )}
+                      {onCleanCache && (
+                        <button
+                          type="button"
+                          onClick={handleCleanCacheClick}
+                          disabled={isCleaningCache}
+                          className="inline-flex items-center justify-center gap-1 text-[11px] font-bold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 px-2.5 py-1.5 rounded-md transition cursor-pointer disabled:opacity-60"
+                        >
+                          <span>{isCleaningCache ? 'Limpando...' : 'Limpar Cache'}</span>
+                        </button>
+                      )}
+                    </div>
                   </div>
                 ) : (
                   <>

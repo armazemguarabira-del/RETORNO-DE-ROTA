@@ -184,9 +184,96 @@ try {
   console.warn("Date prototype toLocaleDateString override skipped:", e);
 }
 
-// Auto-purge all platform caches on startup (Service Workers, Cache Storage, Local Cache)
+// Safe Incognito-like cache hygiene on startup (never blocks startup or wipes user login)
 if (typeof window !== 'undefined') {
+  const purgeBrowserCachesAndReload = async (reloadPage: boolean = true, preserveLogin: boolean = true) => {
+    try {
+      const preserved: Record<string, string> = {};
+      if (preserveLogin) {
+        const keepKeys = [
+          'logiroute_is_authenticated',
+          'logiroute_authenticated_user_id',
+          'logiroute_authenticated_user',
+          'logiroute_last_login_username',
+          'logiroute_active_tab',
+          'logiroute_theme'
+        ];
+        keepKeys.forEach((k) => {
+          const val = localStorage.getItem(k);
+          if (val !== null) preserved[k] = val;
+        });
+      }
+
+      const removeKeys = [
+        'logiroute_cached_app_db',
+        'logiroute_pending_sync_payload',
+        'logiroute_pending_sync_ts',
+        'logiroute_pending_fs_keys',
+        'logiroute_explicit_reset',
+        'logiroute_cached_controle_sobras',
+        'conferente_active_session_id',
+        'active_firebase_config',
+        'logiroute_firebase_client_config'
+      ];
+      removeKeys.forEach((k) => {
+        try { localStorage.removeItem(k); } catch {}
+      });
+
+      for (let i = localStorage.length - 1; i >= 0; i--) {
+        const k = localStorage.key(i);
+        if (k && (k.startsWith('logiroute_cache_') || k.startsWith('logiroute_doc_cache_'))) {
+          try { localStorage.removeItem(k); } catch {}
+        }
+      }
+
+      if (preserveLogin) {
+        Object.keys(preserved).forEach((k) => {
+          try { localStorage.setItem(k, preserved[k]); } catch {}
+        });
+      }
+
+      for (let i = sessionStorage.length - 1; i >= 0; i--) {
+        const k = sessionStorage.key(i);
+        if (k && k.startsWith('logiroute_doc_cache_')) {
+          sessionStorage.removeItem(k);
+        }
+      }
+
+      if ('serviceWorker' in navigator) {
+        const regs = await navigator.serviceWorker.getRegistrations().catch(() => []);
+        await Promise.all(regs.map((r) => r.unregister().catch(() => {})));
+      }
+      if ('caches' in window) {
+        const names = await caches.keys().catch(() => []);
+        await Promise.all(names.map((n) => caches.delete(n).catch(() => {})));
+      }
+      if (typeof indexedDB !== 'undefined' && typeof indexedDB.databases === 'function') {
+        const dbs = await indexedDB.databases().catch(() => []);
+        for (const dbInfo of dbs) {
+          if (dbInfo.name && dbInfo.name.startsWith('firestore')) {
+            try { indexedDB.deleteDatabase(dbInfo.name); } catch {}
+          }
+        }
+      }
+    } catch (e) {
+      console.warn('Cache purge warning:', e);
+    }
+
+    if (reloadPage) {
+      try {
+        const url = new URL(window.location.href);
+        url.searchParams.set('_r', String(Date.now()));
+        window.location.replace(url.toString());
+      } catch {
+        window.location.reload();
+      }
+    }
+  };
+
+  (window as any).__logiroutePurgeCaches = purgeBrowserCachesAndReload;
+
   try {
+    // Clean legacy caches & Service Workers quietly
     if ('serviceWorker' in navigator) {
       navigator.serviceWorker.getRegistrations().then((registrations) => {
         for (const reg of registrations) {
@@ -202,13 +289,32 @@ if (typeof window !== 'undefined') {
       }).catch(() => {});
     }
     localStorage.removeItem('logiroute_cached_app_db');
+
+    // Auto-purge stale/poisoned offline queue (> 6h old or > 1.5MB) so normal tabs behave like Incognito
+    const rawPending = localStorage.getItem('logiroute_pending_sync_payload');
+    if (rawPending) {
+      const pendingTs = Number(localStorage.getItem('logiroute_pending_sync_ts') || '0');
+      const MAX_QUEUE_AGE_MS = 6 * 60 * 60 * 1000;
+      const isTooOld = !pendingTs || Date.now() - pendingTs > MAX_QUEUE_AGE_MS;
+      const isTooBig = rawPending.length > 1500000;
+      if (isTooOld || isTooBig) {
+        localStorage.removeItem('logiroute_pending_sync_payload');
+        localStorage.removeItem('logiroute_pending_sync_ts');
+        localStorage.removeItem('logiroute_pending_fs_keys');
+      }
+    }
+
     for (let i = sessionStorage.length - 1; i >= 0; i--) {
       const k = sessionStorage.key(i);
       if (k && k.startsWith('logiroute_doc_cache_')) {
         sessionStorage.removeItem(k);
       }
     }
-    if (typeof indexedDB !== 'undefined' && typeof indexedDB.databases === 'function') {
+
+    // One-time Firestore IndexedDB cleanup per browser profile (instead of racing every single boot!)
+    const idbCleanedKey = 'logiroute_idb_purged_v2';
+    if (!localStorage.getItem(idbCleanedKey) && typeof indexedDB !== 'undefined' && typeof indexedDB.databases === 'function') {
+      localStorage.setItem(idbCleanedKey, '1');
       indexedDB.databases().then((dbs) => {
         for (const dbInfo of dbs) {
           if (dbInfo.name && dbInfo.name.startsWith('firestore')) {
@@ -218,8 +324,15 @@ if (typeof window !== 'undefined') {
       }).catch(() => {});
     }
   } catch (e) {
-    console.warn("Auto cache purge encountered error:", e);
+    console.warn("Auto cache hygiene encountered error:", e);
   }
+
+  // Mobile Chrome/Safari bfcache restore detector: immediately force fresh map fetch
+  window.addEventListener('pageshow', (event: PageTransitionEvent) => {
+    if (event && event.persisted) {
+      window.dispatchEvent(new CustomEvent('logiroute_bfcache_restore'));
+    }
+  });
 }
 
 createRoot(document.getElementById('root')!).render(

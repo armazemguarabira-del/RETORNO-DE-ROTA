@@ -386,6 +386,7 @@ export default function App() {
   };
 
   const PENDING_SYNC_STORAGE_KEY = 'logiroute_pending_sync_payload';
+  const PENDING_SYNC_TS_KEY = 'logiroute_pending_sync_ts';
   const PENDING_FS_KEYS_STORAGE_KEY = 'logiroute_pending_fs_keys';
   const pendingServerRetryRef = useRef<Record<string, any>>({});
   const pendingFirestoreRetryRef = useRef<Record<string, any>>({});
@@ -395,6 +396,14 @@ export default function App() {
     try {
       const raw = localStorage.getItem(PENDING_SYNC_STORAGE_KEY);
       if (!raw) return {};
+      const ts = Number(localStorage.getItem(PENDING_SYNC_TS_KEY) || '0');
+      const MAX_QUEUE_AGE_MS = 6 * 60 * 60 * 1000;
+      if (!ts || Date.now() - ts > MAX_QUEUE_AGE_MS || raw.length > 1500000) {
+        localStorage.removeItem(PENDING_SYNC_STORAGE_KEY);
+        localStorage.removeItem(PENDING_SYNC_TS_KEY);
+        localStorage.removeItem(PENDING_FS_KEYS_STORAGE_KEY);
+        return {};
+      }
       const parsed = JSON.parse(raw);
       return parsed && typeof parsed === 'object' ? parsed : {};
     } catch {
@@ -428,11 +437,15 @@ export default function App() {
     try {
       const existing = readPendingSyncQueue();
       const merged = mergeIncrementalDbUpdate(existing, updates);
+      const serialized = JSON.stringify(merged);
+      const nowStr = String(Date.now());
       try {
-        localStorage.setItem(PENDING_SYNC_STORAGE_KEY, JSON.stringify(merged));
+        if (serialized.length > 1500000) throw new Error('payload_too_large');
+        localStorage.setItem(PENDING_SYNC_STORAGE_KEY, serialized);
+        localStorage.setItem(PENDING_SYNC_TS_KEY, nowStr);
       } catch (quotaErr) {
-        // Fallback: preserve at least critical active operational keys (last 14 days) if storage is full
-        const cutoff = new Date(Date.now() - 14 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+        // Fallback: preserve only active/recent operational records so mobile browsers never bloat
+        const cutoff = new Date(Date.now() - 3 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
         const compact: Record<string, any> = {};
         if (Array.isArray(merged.audits)) {
           compact.audits = merged.audits.filter((a: any) => {
@@ -449,10 +462,11 @@ export default function App() {
           });
         }
         if (Array.isArray(merged.fiscalAlerts)) {
-          compact.fiscalAlerts = merged.fiscalAlerts.slice(0, 100);
+          compact.fiscalAlerts = merged.fiscalAlerts.slice(0, 50);
         }
         try {
           localStorage.setItem(PENDING_SYNC_STORAGE_KEY, JSON.stringify(compact));
+          localStorage.setItem(PENDING_SYNC_TS_KEY, nowStr);
         } catch {
           if (Date.now() - lastQuotaWarnRef.current > 30000) {
             lastQuotaWarnRef.current = Date.now();
@@ -476,8 +490,10 @@ export default function App() {
       if (changed) {
         if (Object.keys(existing).length === 0) {
           localStorage.removeItem(PENDING_SYNC_STORAGE_KEY);
+          localStorage.removeItem(PENDING_SYNC_TS_KEY);
         } else {
           localStorage.setItem(PENDING_SYNC_STORAGE_KEY, JSON.stringify(existing));
+          localStorage.setItem(PENDING_SYNC_TS_KEY, String(Date.now()));
         }
       }
     } catch (e) {}
@@ -1238,7 +1254,10 @@ export default function App() {
       if (!ignoreLocalResetFlag && localStorage.getItem('logiroute_explicit_reset') === 'true') {
         return;
       }
-      const res = await fetch('/api/db', { cache: 'no-store' });
+      const res = await fetch(`/api/db?t=${Date.now()}`, {
+        cache: 'no-store',
+        headers: { 'Cache-Control': 'no-cache', 'Pragma': 'no-cache' }
+      });
       let serverDb: any = null;
       if (res.ok) {
         const contentType = res.headers.get("content-type");
@@ -1278,23 +1297,130 @@ export default function App() {
     }
   };
 
-  // Fast targeted refresh for Conferente/Fiscal maps & conferences (pulls directly from Firestore or server)
+  // Auto-detect newer server bundle version and silently refresh stale mobile tabs (never mid-audit)
+  const checkServerVersionFreshness = (serverVersion?: string) => {
+    if (!serverVersion || typeof window === 'undefined') return;
+    try {
+      const VERSION_KEY = 'logiroute_server_version';
+      const RELOAD_GUARD_KEY = 'logiroute_reloaded_for_version';
+      const prevVersion = localStorage.getItem(VERSION_KEY);
+      if (!prevVersion) {
+        localStorage.setItem(VERSION_KEY, serverVersion);
+        return;
+      }
+      if (prevVersion !== serverVersion) {
+        localStorage.setItem(VERSION_KEY, serverVersion);
+        const alreadyReloaded = sessionStorage.getItem(RELOAD_GUARD_KEY);
+        const hasOpenAudit = Boolean(localStorage.getItem('conferente_active_session_id'));
+        if (alreadyReloaded !== serverVersion && !hasOpenAudit) {
+          sessionStorage.setItem(RELOAD_GUARD_KEY, serverVersion);
+          const purgeFn = (window as any).__logiroutePurgeCaches;
+          if (typeof purgeFn === 'function') {
+            purgeFn(true, true);
+          }
+        }
+      }
+    } catch {}
+  };
+
+  // Ultra-fast lightweight live maps fetch (bypasses browser/SW cache completely and skips giant archives)
+  const fetchLiveMapsFromServer = async (forceBypassLocks: boolean = false): Promise<boolean> => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    try {
+      const res = await fetch(`/api/maps-live?t=${Date.now()}`, {
+        cache: 'no-store',
+        headers: { 'Cache-Control': 'no-cache', 'Pragma': 'no-cache' },
+        signal: controller.signal
+      });
+      if (!res.ok) return false;
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) return false;
+      const data = await res.json();
+      if (!data?.success) return false;
+
+      if (data.version) {
+        checkServerVersionFreshness(data.version);
+      }
+
+      if (data._explicitlyReset === true) return false;
+      if (Array.isArray(data.importedRoutes) && data.importedRoutes.length > 0) {
+        try { localStorage.removeItem('logiroute_explicit_reset'); } catch {}
+        hasReceivedRemoteRoutesRef.current = true;
+      }
+
+      if (forceBypassLocks) {
+        delete lastWriteByKeyRef.current['importedRoutes'];
+      }
+
+      const partial: Record<string, any> = {};
+      if (Array.isArray(data.importedRoutes)) {
+        partial.importedRoutes = data.importedRoutes;
+      }
+      if (Array.isArray(data.returnForecasts)) {
+        partial.returnForecasts = data.returnForecasts;
+      }
+      if (Array.isArray(data.activeAudits) && data.activeAudits.length > 0) {
+        const merged = mergeIncrementalDbUpdate(
+          { audits: auditsRef.current || [] },
+          { audits: data.activeAudits }
+        );
+        if (Array.isArray(merged.audits)) {
+          partial.audits = merged.audits;
+        }
+      }
+      if (Object.keys(partial).length > 0) {
+        applyDirectDbRef.current(partial);
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  // One-tap Incognito-like cache reset keeping user logged in
+  const handleHardCleanCache = async () => {
+    const purgeFn = (window as any).__logiroutePurgeCaches;
+    if (typeof purgeFn === 'function') {
+      await purgeFn(true, true);
+    } else {
+      window.location.reload();
+    }
+  };
+
+  // Fast targeted refresh for Conferente/Fiscal maps & conferences (runs lightweight server fetch in parallel with Firestore!)
   const handleRefreshMaps = async () => {
     try {
       delete lastWriteByKeyRef.current['importedRoutes'];
       delete lastWriteByKeyRef.current['audits'];
+
+      const fastServerPromise = fetchLiveMapsFromServer(true);
+
       if (isClientFirebaseActive() && !clientPermissionDenied) {
         const lastRoutesSync = getLastCollectionSyncTime('importedRoutes');
         if (lastRoutesSync === 0 || Date.now() - lastRoutesSync > 20000) {
           forceReconnect();
         }
-        const partial = await fetchCollectionsFromFirestore(['importedRoutes', 'audits', 'returnForecasts', 'carregamentoProcesses']);
+        const fsPromise = Promise.race([
+          fetchCollectionsFromFirestore(['importedRoutes', 'audits', 'returnForecasts', 'carregamentoProcesses']),
+          new Promise<null>((resolve) => setTimeout(() => resolve(null), 3500))
+        ]).catch(() => null);
+
+        const [srvOk, partial] = await Promise.all([fastServerPromise, fsPromise]);
         if (partial && Array.isArray(partial.importedRoutes) && partial.importedRoutes.length > 0) {
           hasReceivedRemoteRoutesRef.current = true;
           applyDirectDb(partial);
           return;
         }
+        if (srvOk) return;
+      } else {
+        const srvOk = await fastServerPromise;
+        if (srvOk) return;
       }
+
       await handleForceSyncServer(true);
     } catch (err) {
       console.warn('Error refreshing maps:', err);
@@ -1673,6 +1799,13 @@ export default function App() {
       }
     };
 
+    const handleBfcacheRestore = () => {
+      console.log('[AppSync] Página restaurada do cache do celular (bfcache). Atualizando mapas agora...');
+      sseFailures = 0;
+      connectSSE();
+      fetchLiveMapsFromServer(true);
+    };
+
     sseWatchdogInterval = setInterval(() => {
       if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
       if (typeof navigator !== 'undefined' && !navigator.onLine) return;
@@ -1681,20 +1814,25 @@ export default function App() {
         console.warn('[SSE] Stream silencioso ou fechado no dispositivo móvel. Reconectando...');
         sseFailures = 0;
         connectSSE();
-        if (clientPermissionDenied || !isClientFirebaseActive()) {
-          handleForceSyncServer(true);
+        fetchLiveMapsFromServer(false);
+      } else if (syncProfileForFirestore === 'mobile') {
+        const fsFresh = isClientFirebaseActive() && !clientPermissionDenied && getLastCollectionSyncTime('importedRoutes') > 0 && Date.now() - getLastCollectionSyncTime('importedRoutes') < 20000;
+        if (!fsFresh) {
+          fetchLiveMapsFromServer(false);
         }
       }
     }, 15000);
 
     document.addEventListener('visibilitychange', handleVisibilityReconnect);
     window.addEventListener('online', handleOnlineReconnect);
+    window.addEventListener('logiroute_bfcache_restore', handleBfcacheRestore);
     connectSSE();
 
     return () => {
       isDisposed = true;
       document.removeEventListener('visibilitychange', handleVisibilityReconnect);
       window.removeEventListener('online', handleOnlineReconnect);
+      window.removeEventListener('logiroute_bfcache_restore', handleBfcacheRestore);
       if (sseWatchdogInterval) {
         clearInterval(sseWatchdogInterval);
       }
@@ -2355,12 +2493,11 @@ export default function App() {
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  window.location.reload();
-                }}
+                onClick={() => handleHardCleanCache()}
                 className="bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold py-1.5 px-3 rounded-md transition-all flex items-center gap-1 cursor-pointer"
+                title="Limpa o cache do navegador sem deslogar e busca os mapas atualizados"
               >
-                Reconectar
+                Limpar Cache
               </button>
             </div>
           </div>
@@ -2434,6 +2571,7 @@ export default function App() {
             onSaveEmpilhadores={handleSaveEmpilhadores}
             blitzEntries={blitzEntries}
             onRefreshMaps={handleRefreshMaps}
+            onCleanCache={handleHardCleanCache}
             onSubmitAuditBundle={handleSubmitAuditBundle}
             onNavigateTab={(tab: string) => setActiveTab(tab)}
           />
@@ -2691,6 +2829,7 @@ export default function App() {
               onSaveEmpilhadores={handleSaveEmpilhadores}
               blitzEntries={blitzEntries}
               onRefreshMaps={handleRefreshMaps}
+              onCleanCache={handleHardCleanCache}
               onSubmitAuditBundle={handleSubmitAuditBundle}
               onNavigateTab={(tab: string) => setActiveTab(tab)}
             />
