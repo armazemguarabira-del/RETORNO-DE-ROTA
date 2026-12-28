@@ -387,6 +387,16 @@ function mergeIncrementalDbUpdate(currentRaw = {}, incomingRaw = {}) {
       const incUpdated = inc.updatedAt || inc.endTime || inc.startTime || "";
       const exScore = getAuditScoreForMerge(ex);
       const incScore = getAuditScoreForMerge(inc);
+      const exIsSubmitted = ex.status === "conferido_fisico" || ex.status === "recontagem_finalizada";
+      const incIsOpen = inc.status === "em_aberto" || inc.status === "reconferencia";
+      if (exIsSubmitted && incIsOpen && !inc.reopened && !inc.reopeningRequested) {
+        resultMap.set(inc.id, ex);
+        return;
+      }
+      if (incScore > exScore) {
+        resultMap.set(inc.id, inc);
+        return;
+      }
       if (exUpdated && incUpdated && incUpdated < exUpdated && incScore <= exScore && !inc.reopened && !inc.reopeningRequested) {
         resultMap.set(inc.id, ex);
       } else {
