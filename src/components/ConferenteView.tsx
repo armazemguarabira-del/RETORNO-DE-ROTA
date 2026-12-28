@@ -176,6 +176,14 @@ interface ConferenteViewProps {
   blitzEntries?: BlitzRefugoEntry[];
   onNavigateTab?: (tab: string) => void;
   onRefreshMaps?: () => Promise<void>;
+  onSubmitAuditBundle?: (bundle: {
+    audits: AuditSession[];
+    alerts?: FiscalAlert[];
+    importedRoutes?: ImportedRoute[];
+    targetAudit: AuditSession;
+    targetRoutes?: ImportedRoute[];
+    newAlert?: FiscalAlert | null;
+  }) => Promise<{ ok: boolean; firestoreOk: boolean; serverOk: boolean; firestoreBlocked: boolean }>;
 }
 
 const ensureNormalizedSessionAssets = (
@@ -285,7 +293,8 @@ export default function ConferenteView({
   onSaveEmpilhadores,
   blitzEntries = [],
   onNavigateTab,
-  onRefreshMaps
+  onRefreshMaps,
+  onSubmitAuditBundle
 }: ConferenteViewProps) {
   const registeredMotoristas = useMemo(
     () => (drivers || []).filter(d => d.role === 'MOTORISTA' && isOfficiallyRegisteredDriver(d)),
@@ -2792,6 +2801,7 @@ export default function ConferenteView({
 
       const matchedUpdatedRoutes: ImportedRoute[] = [];
       let updatedRoutes = importedRoutes;
+      const sessionDateNorm = String(activeSession.routeDate || activeSession.arrivalDate || activeSession.startTime || '').slice(0, 10);
       if (onSaveImportedRoutes && importedRoutes) {
         const targetMapCodes = (activeSession.unifiedMaps && activeSession.unifiedMaps.length > 0)
           ? activeSession.unifiedMaps.map(m => normalizeMapCode(m).toUpperCase())
@@ -2800,7 +2810,9 @@ export default function ConferenteView({
 
         updatedRoutes = importedRoutes.map(r => {
           const rNorm = normalizeMapCode(r.routeMap).toUpperCase();
-          const isMatched = rNorm === sessionMapNorm || targetMapCodes.includes(rNorm);
+          const rDateNorm = String(r.routeDate || '').slice(0, 10);
+          const dateCompatible = !sessionDateNorm || !rDateNorm || rDateNorm === sessionDateNorm;
+          const isMatched = dateCompatible && (rNorm === sessionMapNorm || targetMapCodes.includes(rNorm));
           if (isMatched) {
             const updatedRoute: ImportedRoute = { ...r, status: 'em_analise' as const, updatedAt: now };
             matchedUpdatedRoutes.push(updatedRoute);
@@ -2810,30 +2822,45 @@ export default function ConferenteView({
         });
       }
 
-      let syncRes = { ok: true, syncedToServer: true };
-      if (isClientFirebaseActive()) {
-        const batchOps: Array<{ colName: string; item: any }> = [
-          { colName: 'audits', item: finalizedSession }
-        ];
-        if (newAlert) {
-          batchOps.push({ colName: 'fiscalAlerts', item: newAlert });
-        }
-        matchedUpdatedRoutes.forEach(r => {
-          batchOps.push({ colName: 'importedRoutes', item: r });
-        });
-        syncRes = await saveTargetedBatchToFirestore(batchOps, 6000);
-      }
+      let firestoreOk = false;
+      let serverOk = false;
+      let firestoreBlocked = !isClientFirebaseActive();
 
-      onSaveAudits(finalAudits);
-      if (onSaveAlerts && newAlert) {
-        onSaveAlerts(updatedAlerts);
-      }
-      if (onSaveImportedRoutes && importedRoutes) {
-        onSaveImportedRoutes(updatedRoutes);
+      if (onSubmitAuditBundle) {
+        const bundleRes = await onSubmitAuditBundle({
+          audits: finalAudits,
+          alerts: newAlert ? updatedAlerts : undefined,
+          importedRoutes: importedRoutes ? updatedRoutes : undefined,
+          targetAudit: finalizedSession,
+          targetRoutes: matchedUpdatedRoutes,
+          newAlert
+        });
+        firestoreOk = bundleRes.firestoreOk;
+        serverOk = bundleRes.serverOk;
+        firestoreBlocked = bundleRes.firestoreBlocked;
+      } else {
+        if (isClientFirebaseActive()) {
+          const batchOps: Array<{ colName: string; item: any }> = [
+            { colName: 'audits', item: finalizedSession }
+          ];
+          if (newAlert) batchOps.push({ colName: 'fiscalAlerts', item: newAlert });
+          matchedUpdatedRoutes.forEach(r => batchOps.push({ colName: 'importedRoutes', item: r }));
+          const syncRes = await saveTargetedBatchToFirestore(batchOps, 7000);
+          firestoreOk = Boolean(syncRes?.syncedToServer);
+        }
+        onSaveAudits(finalAudits);
+        if (onSaveAlerts && newAlert) onSaveAlerts(updatedAlerts);
+        if (onSaveImportedRoutes && importedRoutes) onSaveImportedRoutes(updatedRoutes);
+        serverOk = firestoreOk;
       }
 
       setShowBlitzModal(false);
       setIsFinishingAudit(false);
+
+      if (!firestoreOk && !serverOk) {
+        alert(`Atenção: não foi possível confirmar o envio da rota ${activeSession.routeMap} para o servidor nem para a nuvem.\n\nA conferência ficou salva localmente na fila automática e continua aberta na tela. Assim que o sinal estabilizar, toque em finalizar novamente ou avise o Fiscal.`);
+        return;
+      }
 
       const goalDateStr = getAuditWorkDate(finalizedSession) || getLocalDateStr();
       const goalSummary = !finalizedSession.isPernoite
@@ -2848,10 +2875,10 @@ export default function ConferenteView({
 
       if (goalSummary && goalSummary.isLastNonPernoiteCompleted) {
         setLigaLastVehicleModal(goalSummary);
-      } else if (syncRes.syncedToServer) {
+      } else if (firestoreOk) {
         alert(`Conferência e Blitz finalizadas com sucesso! (${refugosTotal} un de refugo apontadas). Rota ${activeSession.routeMap} enviada imediatamente para conciliação fiscal.`);
       } else {
-        alert(`Conferência e Blitz salvas no dispositivo! Aguardando estabilização da internet para aparecer na conciliação fiscal da rota ${activeSession.routeMap}.`);
+        alert(`Conferência e Blitz da rota ${activeSession.routeMap} salvas em contingência local (${firestoreBlocked ? 'nuvem bloqueada por permissão' : 'nuvem indisponível no momento'}).\n\nSe o Fiscal estiver em outro aparelho/rede, confirme o recebimento na tela Fiscal antes de liberar o veículo.`);
       }
 
       setRefugoPhotos([]);
@@ -3041,9 +3068,10 @@ export default function ConferenteView({
         updatedAlerts = [newAlert, ...fiscalAlerts];
       }
 
-      // Transition matching ImportedRoute to em_analise (green status)
+      // Transition matching ImportedRoute to em_analise (filtered by normalized date to avoid touching historical maps)
       const matchedUpdatedRoutes: ImportedRoute[] = [];
       let updatedRoutes = importedRoutes;
+      const sessionDateNorm = String(activeSession.routeDate || activeSession.arrivalDate || activeSession.startTime || '').slice(0, 10);
       if (onSaveImportedRoutes && importedRoutes) {
         const targetMapCodes = (activeSession.unifiedMaps && activeSession.unifiedMaps.length > 0)
           ? activeSession.unifiedMaps.map(m => normalizeMapCode(m).toUpperCase())
@@ -3052,7 +3080,9 @@ export default function ConferenteView({
 
         updatedRoutes = importedRoutes.map(r => {
           const rNorm = normalizeMapCode(r.routeMap).toUpperCase();
-          const isMatched = rNorm === sessionMapNormInner || targetMapCodes.includes(rNorm);
+          const rDateNorm = String(r.routeDate || '').slice(0, 10);
+          const dateCompatible = !sessionDateNorm || !rDateNorm || rDateNorm === sessionDateNorm;
+          const isMatched = dateCompatible && (rNorm === sessionMapNormInner || targetMapCodes.includes(rNorm));
           if (isMatched) {
             const updatedRoute: ImportedRoute = { ...r, status: 'em_analise' as const, updatedAt: now };
             matchedUpdatedRoutes.push(updatedRoute);
@@ -3062,34 +3092,49 @@ export default function ConferenteView({
         });
       }
 
-      let syncRes = { ok: true, syncedToServer: true };
-      if (isClientFirebaseActive()) {
-        try {
-          const batchOps: Array<{ colName: string; item: any }> = [
-            { colName: 'audits', item: updatedSession }
-          ];
-          if (newAlert) {
-            batchOps.push({ colName: 'fiscalAlerts', item: newAlert });
-          }
-          matchedUpdatedRoutes.forEach(r => {
-            batchOps.push({ colName: 'importedRoutes', item: r });
-          });
-          syncRes = await saveTargetedBatchToFirestore(batchOps, 6000);
-        } catch (fsErr) {
-          console.warn('[Conferente] Aviso ao sincronizar conferência com o Firestore:', fsErr);
-          syncRes = { ok: false, syncedToServer: false };
-        }
-      }
+      let firestoreOk = false;
+      let serverOk = false;
+      let firestoreBlocked = !isClientFirebaseActive();
 
-      onSaveAudits(updatedAudits);
-      if (onSaveAlerts && newAlert) {
-        onSaveAlerts(updatedAlerts);
-      }
-      if (onSaveImportedRoutes && importedRoutes) {
-        onSaveImportedRoutes(updatedRoutes);
+      if (onSubmitAuditBundle) {
+        const bundleRes = await onSubmitAuditBundle({
+          audits: updatedAudits,
+          alerts: newAlert ? updatedAlerts : undefined,
+          importedRoutes: importedRoutes ? updatedRoutes : undefined,
+          targetAudit: updatedSession,
+          targetRoutes: matchedUpdatedRoutes,
+          newAlert
+        });
+        firestoreOk = bundleRes.firestoreOk;
+        serverOk = bundleRes.serverOk;
+        firestoreBlocked = bundleRes.firestoreBlocked;
+      } else {
+        if (isClientFirebaseActive()) {
+          try {
+            const batchOps: Array<{ colName: string; item: any }> = [
+              { colName: 'audits', item: updatedSession }
+            ];
+            if (newAlert) batchOps.push({ colName: 'fiscalAlerts', item: newAlert });
+            matchedUpdatedRoutes.forEach(r => batchOps.push({ colName: 'importedRoutes', item: r }));
+            const syncRes = await saveTargetedBatchToFirestore(batchOps, 7000);
+            firestoreOk = Boolean(syncRes?.syncedToServer);
+          } catch (fsErr) {
+            console.warn('[Conferente] Aviso ao sincronizar conferência com o Firestore:', fsErr);
+            firestoreOk = false;
+          }
+        }
+        onSaveAudits(updatedAudits);
+        if (onSaveAlerts && newAlert) onSaveAlerts(updatedAlerts);
+        if (onSaveImportedRoutes && importedRoutes) onSaveImportedRoutes(updatedRoutes);
+        serverOk = firestoreOk;
       }
 
       setIsFinishingAudit(false);
+
+      if (!firestoreOk && !serverOk) {
+        alert(`Atenção: não foi possível confirmar o envio da rota ${activeSession.routeMap} para o servidor nem para a nuvem.\n\nA conferência ficou salva localmente na fila automática e continua aberta na tela. Assim que o sinal estabilizar, toque em finalizar novamente ou avise o Fiscal.`);
+        return;
+      }
 
       const goalDateStr = getAuditWorkDate(updatedSession) || getLocalDateStr();
       const goalSummary = !updatedSession.isPernoite
@@ -3104,10 +3149,10 @@ export default function ConferenteView({
 
       if (goalSummary && goalSummary.isLastNonPernoiteCompleted) {
         setLigaLastVehicleModal(goalSummary);
-      } else if (syncRes.syncedToServer) {
+      } else if (firestoreOk) {
         alert(`${actionText} com sucesso! Enviado imediatamente para conciliação do Auxiliar de Armazém/Logística.`);
       } else {
-        alert(`${actionText} salva localmente no aparelho! Assim que o sinal de internet estabilizar, ela aparecerá automaticamente para o Auxiliar de Armazém/Logística.`);
+        alert(`${actionText} salva em contingência local (${firestoreBlocked ? 'nuvem bloqueada por permissão' : 'nuvem indisponível no momento'}).\n\nSe o Fiscal estiver em outro aparelho/rede, confirme o recebimento na tela Fiscal antes de liberar o veículo.`);
       }
 
       setRefugoPhotos([]);

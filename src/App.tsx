@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import { User, Driver, Vehicle, Product, ActiveAsset, AuditSession, ReturnForecast, FiscalAlert, ImportedRoute, Vale, Empilhador, CarregamentoProcess, ControleSobraItem, FiveSEntry, SafetyReport, BlitzRefugoEntry, ZeroBreakDeclaration, normalizeMapCode } from './types';
 import { DEFAULT_PRODUCTS, DEFAULT_USERS, DEFAULT_EMPILHADORES, DEFAULT_CARREGAMENTOS, deduplicateUsersComprehensive } from './data';
 import { ImageDB } from './imageDb';
-import { isClientFirebaseActive, fetchDirectlyFromFirestore, fetchCollectionsFromFirestore, saveDirectlyToFirestore, deleteDocFromFirestore, subscribeToFirestore, getClientAuthError, getIsFirestoreQuotaExceeded, setFirestoreQuotaExceeded, getActiveFirebaseConfig, switchActiveFirebaseConfig, forceReconnect, getLastSuccessfulSyncTime, getLastCollectionSyncTime } from './clientFirebase';
+import { isClientFirebaseActive, fetchDirectlyFromFirestore, fetchCollectionsFromFirestore, saveDirectlyToFirestore, saveTargetedBatchToFirestore, deleteDocFromFirestore, subscribeToFirestore, getClientAuthError, getIsFirestoreQuotaExceeded, setFirestoreQuotaExceeded, getActiveFirebaseConfig, switchActiveFirebaseConfig, forceReconnect, getLastSuccessfulSyncTime, getLastCollectionSyncTime } from './clientFirebase';
 import { fetchAndMergeClientRecoverySources, mergeHistoricalDbDatasets, mergeIncrementalDbUpdate } from './utils/retroactiveRecovery';
 import Header from './components/Header';
 import ConferenteView from './components/ConferenteView';
@@ -386,6 +386,10 @@ export default function App() {
   };
 
   const PENDING_SYNC_STORAGE_KEY = 'logiroute_pending_sync_payload';
+  const PENDING_FS_KEYS_STORAGE_KEY = 'logiroute_pending_fs_keys';
+  const pendingServerRetryRef = useRef<Record<string, any>>({});
+  const pendingFirestoreRetryRef = useRef<Record<string, any>>({});
+  const lastQuotaWarnRef = useRef<number>(0);
 
   const readPendingSyncQueue = (): Record<string, any> => {
     try {
@@ -398,14 +402,65 @@ export default function App() {
     }
   };
 
+  const readPendingFsKeys = (): string[] => {
+    try {
+      const raw = localStorage.getItem(PENDING_FS_KEYS_STORAGE_KEY);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed.filter((k) => typeof k === 'string') : [];
+    } catch {
+      return [];
+    }
+  };
+
+  const writePendingFsKeys = (keys: string[]) => {
+    try {
+      const unique = Array.from(new Set(keys.filter(Boolean)));
+      if (unique.length === 0) {
+        localStorage.removeItem(PENDING_FS_KEYS_STORAGE_KEY);
+      } else {
+        localStorage.setItem(PENDING_FS_KEYS_STORAGE_KEY, JSON.stringify(unique));
+      }
+    } catch {}
+  };
+
   const writePendingSyncQueue = (updates: Record<string, any>) => {
     try {
       const existing = readPendingSyncQueue();
       const merged = mergeIncrementalDbUpdate(existing, updates);
-      localStorage.setItem(PENDING_SYNC_STORAGE_KEY, JSON.stringify(merged));
-    } catch (e) {
-      // ignore localStorage quota issues
-    }
+      try {
+        localStorage.setItem(PENDING_SYNC_STORAGE_KEY, JSON.stringify(merged));
+      } catch (quotaErr) {
+        // Fallback: preserve at least critical active operational keys (last 14 days) if storage is full
+        const cutoff = new Date(Date.now() - 14 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+        const compact: Record<string, any> = {};
+        if (Array.isArray(merged.audits)) {
+          compact.audits = merged.audits.filter((a: any) => {
+            if (!a) return false;
+            const d = String(a.routeDate || a.arrivalDate || a.endTime || a.startTime || a.updatedAt || '').slice(0, 10);
+            return a.status === 'conferido_fisico' || a.status === 'recontagem_finalizada' || a.status === 'em_aberto' || a.status === 'reconferencia' || !d || d >= cutoff;
+          });
+        }
+        if (Array.isArray(merged.importedRoutes)) {
+          compact.importedRoutes = merged.importedRoutes.filter((r: any) => {
+            if (!r) return false;
+            const d = String(r.routeDate || r.importedAt || r.updatedAt || '').slice(0, 10);
+            return r.status !== 'fechado' || !d || d >= cutoff;
+          });
+        }
+        if (Array.isArray(merged.fiscalAlerts)) {
+          compact.fiscalAlerts = merged.fiscalAlerts.slice(0, 100);
+        }
+        try {
+          localStorage.setItem(PENDING_SYNC_STORAGE_KEY, JSON.stringify(compact));
+        } catch {
+          if (Date.now() - lastQuotaWarnRef.current > 30000) {
+            lastQuotaWarnRef.current = Date.now();
+            console.warn('[AppSync] Armazenamento local cheio; fila mantida apenas em memória até reconectar.', quotaErr);
+          }
+        }
+      }
+    } catch (e) {}
   };
 
   const clearKeysFromPendingSyncQueue = (flushedKeys: string[]) => {
@@ -510,8 +565,9 @@ export default function App() {
 
       let fsSuccess = false;
       let srvSuccess = false;
+      const fsNeeded = isClientFirebaseActive() && !clientPermissionDenied;
 
-      if (isClientFirebaseActive()) {
+      if (fsNeeded) {
         const [fsRes, srvRes] = await Promise.all([
           saveDirectlyToFirestore(payload, false, false).catch((err) => {
             console.warn('[ClientFirebase] Erro ao sincronizar diretamente com o Firestore:', err);
@@ -525,17 +581,39 @@ export default function App() {
         srvSuccess = await postPayloadToServer(payload).catch(() => false);
       }
 
-      if (fsSuccess || srvSuccess) {
-        clearKeysFromPendingSyncQueue(payloadKeys);
+      if (srvSuccess) {
+        payloadKeys.forEach((k) => { delete pendingServerRetryRef.current[k]; });
       } else {
-        console.error('Failed to push batched database updates to server/Firestore; keeping in local queue for retry.');
-        pendingUpdatesRef.current = {
-          ...payload,
-          ...pendingUpdatesRef.current
-        };
+        pendingServerRetryRef.current = mergeIncrementalDbUpdate(pendingServerRetryRef.current, payload);
+      }
+
+      if (fsNeeded) {
+        if (fsSuccess) {
+          payloadKeys.forEach((k) => { delete pendingFirestoreRetryRef.current[k]; });
+          const remainingFsKeys = readPendingFsKeys().filter((k) => !payloadKeys.includes(k));
+          writePendingFsKeys(remainingFsKeys);
+        } else {
+          pendingFirestoreRetryRef.current = mergeIncrementalDbUpdate(pendingFirestoreRetryRef.current, payload);
+          writePendingFsKeys([...readPendingFsKeys(), ...payloadKeys]);
+        }
+      }
+
+      // Only remove keys from persistent offline queue when ALL active destinations confirmed!
+      const fullyClearedKeys = payloadKeys.filter((k) => {
+        const srvDone = !(k in pendingServerRetryRef.current);
+        const fsDone = !fsNeeded || !(k in pendingFirestoreRetryRef.current);
+        return srvDone && fsDone;
+      });
+      if (fullyClearedKeys.length > 0) {
+        clearKeysFromPendingSyncQueue(fullyClearedKeys);
+      }
+
+      if (!srvSuccess || (fsNeeded && !fsSuccess)) {
         if (Date.now() - lastSyncAlertTime.current > 60000) {
           lastSyncAlertTime.current = Date.now();
-          console.warn('[AppSync] Falha ao sincronizar alterações com o servidor. Fila local preservada.');
+          console.warn(
+            `[AppSync] Sincronização parcial/pendente (servidor=${srvSuccess}, nuvem=${fsNeeded ? fsSuccess : 'desativada'}). Fila preservada para reenvio.`
+          );
         }
       }
     };
@@ -1096,21 +1174,63 @@ export default function App() {
       }
     };
 
+    const flushPendingRetries = async () => {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+
+      const srvPayload = { ...pendingServerRetryRef.current };
+      const srvKeys = Object.keys(srvPayload);
+      if (srvKeys.length > 0) {
+        pendingServerRetryRef.current = {};
+        const ok = await postPayloadToServer(srvPayload).catch(() => false);
+        if (ok) {
+          const cleared = srvKeys.filter((k) => !(k in pendingFirestoreRetryRef.current));
+          if (cleared.length > 0) clearKeysFromPendingSyncQueue(cleared);
+        } else {
+          pendingServerRetryRef.current = mergeIncrementalDbUpdate(srvPayload, pendingServerRetryRef.current);
+        }
+      }
+
+      const fsCanRun = isClientFirebaseActive() && !clientPermissionDenied;
+      if (fsCanRun) {
+        const fsPayload = { ...pendingFirestoreRetryRef.current };
+        const fsKeys = Object.keys(fsPayload);
+        if (fsKeys.length > 0) {
+          pendingFirestoreRetryRef.current = {};
+          const ok = await saveDirectlyToFirestore(fsPayload, false, false).catch(() => false);
+          if (ok) {
+            writePendingFsKeys(readPendingFsKeys().filter((k) => !fsKeys.includes(k)));
+            const cleared = fsKeys.filter((k) => !(k in pendingServerRetryRef.current));
+            if (cleared.length > 0) clearKeysFromPendingSyncQueue(cleared);
+          } else {
+            pendingFirestoreRetryRef.current = mergeIncrementalDbUpdate(fsPayload, pendingFirestoreRetryRef.current);
+          }
+        }
+      }
+    };
+
     const handleOnlineReplay = () => {
       const queued = readPendingSyncQueue();
       const qKeys = Object.keys(queued);
       if (qKeys.length > 0) {
         pushDatabaseToServer(queued);
+      } else {
+        flushPendingRetries();
       }
     };
+
+    const retryInterval = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      flushPendingRetries();
+    }, 12000);
 
     window.addEventListener('beforeunload', handleBeforeUnload);
     window.addEventListener('online', handleOnlineReplay);
     return () => {
+      clearInterval(retryInterval);
       window.removeEventListener('beforeunload', handleBeforeUnload);
       window.removeEventListener('online', handleOnlineReplay);
     };
-  }, []);
+  }, [clientPermissionDenied]);
 
   // Reusable force sync handler (used at startup and manually via Liga/Sync actions)
   const handleForceSyncServer = async (ignoreLocalResetFlag: boolean = false) => {
@@ -1810,6 +1930,137 @@ export default function App() {
     pushDatabaseToServer({ importedRoutes: cleaned }, true);
   };
 
+  // Atomic submission bundle for Conferente -> Fiscal (saves audit + route status + alert in ONE shot)
+  const handleSubmitAuditBundle = async (bundle: {
+    audits: AuditSession[];
+    alerts?: FiscalAlert[];
+    importedRoutes?: ImportedRoute[];
+    targetAudit: AuditSession;
+    targetRoutes?: ImportedRoute[];
+    newAlert?: FiscalAlert | null;
+  }): Promise<{ ok: boolean; firestoreOk: boolean; serverOk: boolean; firestoreBlocked: boolean }> => {
+    const nowIso = new Date().toISOString();
+    const writeNow = Date.now();
+    lastWriteTime.current = writeNow;
+    try { localStorage.removeItem('logiroute_explicit_reset'); } catch (e) {}
+
+    // 1. Clean & stamp audits (anti-regression preserved)
+    const prevAudits = auditsRef.current || audits;
+    const prevAuditMap = new Map<string, AuditSession>();
+    prevAudits.forEach(a => { if (a?.id) prevAuditMap.set(a.id, a); });
+
+    const stampedAudits = bundle.audits.map(newAudit => {
+      const oldAudit = prevAuditMap.get(newAudit.id);
+      if (oldAudit && oldAudit === newAudit) return newAudit;
+      if (newAudit.id === bundle.targetAudit.id) {
+        return {
+          ...newAudit,
+          updatedAt: newAudit.updatedAt || nowIso,
+          lastUpdatedBy: newAudit.lastUpdatedBy || currentUser?.name || 'Sistema'
+        };
+      }
+      return newAudit;
+    });
+    const cleanedAudits = cleanAudits(stampedAudits);
+    auditsRef.current = cleanedAudits;
+    setAudits(cleanedAudits);
+    lastWriteByKeyRef.current['audits'] = writeNow;
+
+    // 2. Clean & stamp importedRoutes if provided
+    let cleanedRoutes: ImportedRoute[] | undefined;
+    if (bundle.importedRoutes) {
+      const stampedRoutes = bundle.importedRoutes.map(r => {
+        const isTarget = bundle.targetRoutes?.some(tr =>
+          normalizeMapCode(tr.routeMap).toUpperCase() === normalizeMapCode(r.routeMap).toUpperCase() &&
+          (tr.routeDate || '').slice(0, 10) === (r.routeDate || '').slice(0, 10)
+        );
+        return isTarget ? { ...r, updatedAt: r.updatedAt || nowIso } : r;
+      });
+      cleanedRoutes = cleanImportedRoutes(stampedRoutes, cleanedAudits);
+      importedRoutesRef.current = cleanedRoutes;
+      setImportedRoutes(cleanedRoutes);
+      lastWriteByKeyRef.current['importedRoutes'] = writeNow;
+    }
+
+    // 3. Alerts if provided
+    let nextAlerts: FiscalAlert[] | undefined;
+    if (bundle.alerts) {
+      nextAlerts = bundle.alerts;
+      setFiscalAlerts(nextAlerts);
+      lastWriteByKeyRef.current['fiscalAlerts'] = writeNow;
+    }
+
+    // 4. Unified payload saved to persistent local queue BEFORE network attempt
+    const serverPayload: Record<string, any> = { audits: cleanedAudits };
+    if (cleanedRoutes) serverPayload.importedRoutes = cleanedRoutes;
+    if (nextAlerts) serverPayload.fiscalAlerts = nextAlerts;
+    writePendingSyncQueue(serverPayload);
+
+    // 5. Execute Firestore targeted batch + Server POST atomically in parallel
+    const fsActive = isClientFirebaseActive() && !clientPermissionDenied;
+    const firestoreBlocked = clientPermissionDenied || !isClientFirebaseActive();
+    let firestoreOk = false;
+    let serverOk = false;
+
+    const batchOps: Array<{ colName: string; item: any }> = [
+      { colName: 'audits', item: { ...bundle.targetAudit, updatedAt: bundle.targetAudit.updatedAt || nowIso } }
+    ];
+    if (bundle.newAlert) {
+      batchOps.push({ colName: 'fiscalAlerts', item: bundle.newAlert });
+    }
+    if (bundle.targetRoutes && bundle.targetRoutes.length > 0) {
+      bundle.targetRoutes.forEach(tr => {
+        batchOps.push({ colName: 'importedRoutes', item: { ...tr, updatedAt: tr.updatedAt || nowIso } });
+      });
+    }
+
+    const [fsRes, srvRes] = await Promise.all([
+      fsActive
+        ? saveTargetedBatchToFirestore(batchOps, 7000).catch((err) => {
+            console.warn('[AtomicSubmit] Falha no lote Firestore:', err);
+            return { ok: false, syncedToServer: false };
+          })
+        : Promise.resolve({ ok: false, syncedToServer: false }),
+      postPayloadToServer(serverPayload).catch(() => false)
+    ]);
+
+    firestoreOk = Boolean(fsRes?.syncedToServer);
+    serverOk = Boolean(srvRes);
+
+    const payloadKeys = Object.keys(serverPayload);
+    if (serverOk) {
+      payloadKeys.forEach((k) => { delete pendingServerRetryRef.current[k]; });
+    } else {
+      pendingServerRetryRef.current = mergeIncrementalDbUpdate(pendingServerRetryRef.current, serverPayload);
+    }
+
+    if (fsActive) {
+      if (firestoreOk) {
+        payloadKeys.forEach((k) => { delete pendingFirestoreRetryRef.current[k]; });
+        writePendingFsKeys(readPendingFsKeys().filter((k) => !payloadKeys.includes(k)));
+      } else {
+        pendingFirestoreRetryRef.current = mergeIncrementalDbUpdate(pendingFirestoreRetryRef.current, serverPayload);
+        writePendingFsKeys([...readPendingFsKeys(), ...payloadKeys]);
+      }
+    }
+
+    const clearedKeys = payloadKeys.filter((k) => {
+      const srvDone = !(k in pendingServerRetryRef.current);
+      const fsDone = !fsActive || !(k in pendingFirestoreRetryRef.current);
+      return srvDone && fsDone;
+    });
+    if (clearedKeys.length > 0) {
+      clearKeysFromPendingSyncQueue(clearedKeys);
+    }
+
+    return {
+      ok: firestoreOk || serverOk,
+      firestoreOk,
+      serverOk,
+      firestoreBlocked
+    };
+  };
+
   const handleSaveVales = (newVales: Vale[]) => {
     const cleaned = cleanVales(newVales);
     setVales(cleaned);
@@ -2183,6 +2434,7 @@ export default function App() {
             onSaveEmpilhadores={handleSaveEmpilhadores}
             blitzEntries={blitzEntries}
             onRefreshMaps={handleRefreshMaps}
+            onSubmitAuditBundle={handleSubmitAuditBundle}
             onNavigateTab={(tab: string) => setActiveTab(tab)}
           />
         )}
@@ -2216,6 +2468,7 @@ export default function App() {
             safetyReports={safetyReports}
             zeroBreakDeclarations={zeroBreakDeclarations}
             onSaveLigaData={handleSaveLigaData}
+            onRefreshMaps={handleRefreshMaps}
           />
         )}
 
@@ -2262,6 +2515,7 @@ export default function App() {
             safetyReports={safetyReports}
             zeroBreakDeclarations={zeroBreakDeclarations}
             onSaveLigaData={handleSaveLigaData}
+            onRefreshMaps={handleRefreshMaps}
           />
         )}
 
@@ -2437,6 +2691,7 @@ export default function App() {
               onSaveEmpilhadores={handleSaveEmpilhadores}
               blitzEntries={blitzEntries}
               onRefreshMaps={handleRefreshMaps}
+              onSubmitAuditBundle={handleSubmitAuditBundle}
               onNavigateTab={(tab: string) => setActiveTab(tab)}
             />
           ) : currentUser.role === 'empilhador' ? (
@@ -2534,6 +2789,7 @@ export default function App() {
               safetyReports={safetyReports}
               zeroBreakDeclarations={zeroBreakDeclarations}
               onSaveLigaData={handleSaveLigaData}
+              onRefreshMaps={handleRefreshMaps}
             />
           )
         )}

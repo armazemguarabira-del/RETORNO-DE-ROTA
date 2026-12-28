@@ -503,7 +503,21 @@ export function mergeIncrementalDbUpdate(
       const exScore = getAuditScoreForMerge(ex);
       const incScore = getAuditScoreForMerge(inc);
 
-      // Prefer incoming when same or newer timestamp, OR higher workflow status; keep existing only if incoming is demonstrably stale
+      const exIsSubmitted = ex.status === 'conferido_fisico' || ex.status === 'recontagem_finalizada';
+      const incIsOpen = inc.status === 'em_aberto' || inc.status === 'reconferencia';
+      // Never let a stale open draft overwrite an already-submitted physical conference unless explicitly reopened/recounted
+      if (exIsSubmitted && incIsOpen && !inc.reopened && !inc.reopeningRequested) {
+        resultMap.set(inc.id, ex);
+        return;
+      }
+
+      // Always accept higher workflow stage (e.g. em_aberto -> conferido_fisico) even if mobile clock is slightly behind
+      if (incScore > exScore) {
+        resultMap.set(inc.id, inc);
+        return;
+      }
+
+      // Prefer incoming when same or newer timestamp; keep existing only if incoming is demonstrably stale
       if (exUpdated && incUpdated && incUpdated < exUpdated && incScore <= exScore && !inc.reopened && !inc.reopeningRequested) {
         resultMap.set(inc.id, ex);
       } else {

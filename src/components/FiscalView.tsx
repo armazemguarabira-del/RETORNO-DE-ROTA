@@ -317,6 +317,7 @@ interface FiscalViewProps {
     safetyReports?: SafetyReport[];
     zeroBreakDeclarations?: ZeroBreakDeclaration[];
   }) => void;
+  onRefreshMaps?: () => Promise<void>;
 }
 
 function splitCsvLine(line: string, sep: string): string[] {
@@ -862,14 +863,29 @@ export default function FiscalView({
   fiveSEntries = [],
   safetyReports = [],
   zeroBreakDeclarations = [],
-  onSaveLigaData
+  onSaveLigaData,
+  onRefreshMaps
 }: FiscalViewProps) {
   // Navigation / Workspace selection
   const [activeSession, setActiveSession] = useState<AuditSession | null>(null);
+  const [isRefreshingMaps, setIsRefreshingMaps] = useState(false);
+  const handleRefreshQueue = async () => {
+    if (!onRefreshMaps || isRefreshingMaps) return;
+    setIsRefreshingMaps(true);
+    try {
+      await onRefreshMaps();
+    } finally {
+      setIsRefreshingMaps(false);
+    }
+  };
   const canScoreEmpilhadores = currentUser.role === 'auxiliar_logistica' || currentUser.role === 'gestor';
   const [showEmpilhadorSideGuide, setShowEmpilhadorSideGuide] = useState<boolean>(
     () => currentUser.role === 'auxiliar_logistica'
   );
+  // Daily scope for Monitoramento Integrado de Processos / Sendo Trabalhados
+  const [monitorDate, setMonitorDate] = useState<string>(() => getTodayYYYYMMDD());
+  const [monitorDateManuallyPicked, setMonitorDateManuallyPicked] = useState<boolean>(false);
+  const [monitorOnlySelectedDay, setMonitorOnlySelectedDay] = useState<boolean>(true);
 
   // Toggle Pernoite across all modules (Imported Routes, Audits, Forecasts, Carregamentos)
   const handleTogglePernoite = (target: { routeMap?: string; plate?: string; isPernoite?: boolean }) => {
@@ -1215,10 +1231,11 @@ export default function FiscalView({
         (a.unifiedMaps && a.unifiedMaps.some(m => normalizeMapCode(m).toUpperCase() === norm || m.trim().toUpperCase() === upper));
       if (!isMatch) return false;
 
-      // If routeDate is specified, only match audits that share the same date
+      // If routeDate is specified, only match audits that share the same normalized date
       if (routeDate) {
-        const aDate = a.arrivalDate || a.routeDate || a.endTime?.split('T')[0] || a.startTime?.split('T')[0];
-        if (aDate && aDate !== routeDate) return false;
+        const rDateNorm = String(routeDate).slice(0, 10);
+        const aDate = String(a.routeDate || a.arrivalDate || a.endTime || a.startTime || '').slice(0, 10);
+        if (aDate && rDateNorm && aDate !== rDateNorm) return false;
       }
 
       const isFinished = (a.status === 'finalizado_ok' || a.status === 'finalizado_divergente') && !a.reopeningRequested;
@@ -4693,7 +4710,7 @@ export default function FiscalView({
 
     // Exclude if another non-reopened audit session for the same map and date is ALREADY finalized
     const normA = normalizeMapCode(a.routeMap).toUpperCase();
-    const aDate = a.routeDate || a.arrivalDate || a.endTime?.split('T')[0] || a.startTime?.split('T')[0];
+    const aDate = String(a.routeDate || a.arrivalDate || a.endTime || a.startTime || '').slice(0, 10);
     if (!a.reopened) {
       const hasAlreadyFinished = audits.some(other => {
         if (other.id === a.id) return false;
@@ -4701,7 +4718,7 @@ export default function FiscalView({
         if (!isFinished) return false;
 
         const normOther = normalizeMapCode(other.routeMap).toUpperCase();
-        const otherDate = other.routeDate || other.arrivalDate || other.endTime?.split('T')[0] || other.startTime?.split('T')[0];
+        const otherDate = String(other.routeDate || other.arrivalDate || other.endTime || other.startTime || '').slice(0, 10);
         if (!aDate || !otherDate || aDate !== otherDate) return false;
         const sameMap = normOther === normA || (other.unifiedMaps && other.unifiedMaps.some(m => normalizeMapCode(m).toUpperCase() === normA));
         return sameMap;
@@ -4717,7 +4734,8 @@ export default function FiscalView({
         const rNorm = normalizeMapCode(r.routeMap).toUpperCase();
         const sameMap = rNorm === normA || targetMaps.includes(rNorm);
         if (!sameMap) return false;
-        if (r.routeDate && aDate && r.routeDate !== aDate) return false;
+        const rDate = String(r.routeDate || '').slice(0, 10);
+        if (rDate && aDate && rDate !== aDate) return false;
         return true;
       });
       if (matchedRoutes.length > 0 && matchedRoutes.every(r => r.status === 'fechado')) {
@@ -4743,41 +4761,116 @@ export default function FiscalView({
     a.financeiroCiente !== true
   );
 
+  // Resolve effective operational day for the monitoring board
+  const toLocalDateStr = (val?: string): string => {
+    if (!val) return '';
+    const trimmed = String(val).trim();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
+    const d = new Date(trimmed);
+    if (isNaN(d.getTime())) return trimmed.slice(0, 10);
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${y}-${m}-${day}`;
+  };
+
+  const getRouteBoardDate = (r: ImportedRoute): string => {
+    const rd = String(r.routeDate || '').trim().slice(0, 10);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(rd)) return rd;
+    return toLocalDateStr(r.importedAt);
+  };
+
+  const getAuditBoardDate = (a: AuditSession): string => {
+    const ad = String(a.routeDate || a.arrivalDate || '').trim().slice(0, 10);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(ad)) return ad;
+    return toLocalDateStr(a.endTime || a.startTime);
+  };
+
+  const effectiveMonitorDate = React.useMemo(() => {
+    if (monitorDateManuallyPicked) return monitorDate;
+    const today = getTodayYYYYMMDD();
+    const hasTodayRoutes = (importedRoutes || []).some(r => getRouteBoardDate(r) === today);
+    if (hasTodayRoutes) return today;
+
+    // Fallback to the latest routeDate that has pending/active routes (e.g. morning return of prior day)
+    let latestActiveDate = '';
+    (importedRoutes || []).forEach(r => {
+      if (r.status === 'fechado') return;
+      const d = getRouteBoardDate(r);
+      if (d && d > latestActiveDate) latestActiveDate = d;
+    });
+    if (latestActiveDate) return latestActiveDate;
+
+    // Fallback to latest route date overall or today
+    let latestAnyDate = '';
+    (importedRoutes || []).forEach(r => {
+      const d = getRouteBoardDate(r);
+      if (d && d > latestAnyDate) latestAnyDate = d;
+    });
+    return latestAnyDate || today;
+  }, [importedRoutes, monitorDate, monitorDateManuallyPicked]);
+
+  // Scoped routes & audits for the Monitoramento Integrado de Processos board
+  const boardRoutes = React.useMemo(() => {
+    if (!monitorOnlySelectedDay) return importedRoutes || [];
+    return (importedRoutes || []).filter(r => getRouteBoardDate(r) === effectiveMonitorDate);
+  }, [importedRoutes, monitorOnlySelectedDay, effectiveMonitorDate]);
+
+  const boardPendingAudits = React.useMemo(() => {
+    if (!monitorOnlySelectedDay) return pendingAudits;
+    return pendingAudits.filter(a => getAuditBoardDate(a) === effectiveMonitorDate);
+  }, [pendingAudits, monitorOnlySelectedDay, effectiveMonitorDate]);
+
+  const boardReconciledAudits = React.useMemo(() => {
+    const finished = audits.filter(a => (a.status === 'finalizado_ok' || a.status === 'finalizado_divergente') && !a.reopeningRequested);
+    if (!monitorOnlySelectedDay) return finished;
+    return finished.filter(a => getAuditBoardDate(a) === effectiveMonitorDate);
+  }, [audits, monitorOnlySelectedDay, effectiveMonitorDate]);
+
+  const hiddenPreviousDayCount = React.useMemo(() => {
+    if (!monitorOnlySelectedDay) return 0;
+    return (importedRoutes || []).filter(r => {
+      if (r.status === 'fechado' || isRouteClosed(r.routeMap, r.routeDate)) return false;
+      return getRouteBoardDate(r) !== effectiveMonitorDate;
+    }).length;
+  }, [importedRoutes, audits, monitorOnlySelectedDay, effectiveMonitorDate]);
+
+  const isBoardAwaitingConciliation = (mapCode: string, routeDate?: string) => {
+    const normR = normalizeMapCode(mapCode).toUpperCase();
+    const upperR = mapCode.trim().toUpperCase();
+    const rDateNorm = String(routeDate || '').slice(0, 10);
+    return pendingAudits.some(a => {
+      if (rDateNorm) {
+        const aDate = getAuditBoardDate(a);
+        if (aDate && aDate !== rDateNorm) return false;
+      }
+      const normA = normalizeMapCode(a.routeMap).toUpperCase();
+      const upperA = a.routeMap.trim().toUpperCase();
+      return normA === normR || upperA === upperR || (a.unifiedMaps && a.unifiedMaps.some(m => normalizeMapCode(m).toUpperCase() === normR || m.trim().toUpperCase() === upperR));
+    });
+  };
+
   // Memoized process metrics for "Monitoramento Integrado de Processos"
   const processProgressMetrics = React.useMemo(() => {
-    const isAwaitingConciliation = (mapCode: string, routeDate?: string) => {
-      const normR = normalizeMapCode(mapCode).toUpperCase();
-      const upperR = mapCode.trim().toUpperCase();
-      return pendingAudits.some(a => {
-        if (routeDate) {
-          const aDate = a.arrivalDate || a.routeDate || a.endTime?.split('T')[0] || a.startTime?.split('T')[0];
-          if (aDate && aDate !== routeDate) return false;
-        }
-        const normA = normalizeMapCode(a.routeMap).toUpperCase();
-        const upperA = a.routeMap.trim().toUpperCase();
-        return normA === normR || upperA === upperR || (a.unifiedMaps && a.unifiedMaps.some(m => normalizeMapCode(m).toUpperCase() === normR || m.trim().toUpperCase() === upperR));
-      });
-    };
-
-    const workingRoutes = importedRoutes.filter(r => 
-      r.status !== 'fechado' && 
-      r.status !== 'em_analise' && 
-      !isRouteClosed(r.routeMap, r.routeDate) &&
-      !isAwaitingConciliation(r.routeMap, r.routeDate)
-    );
+    const workingRoutes = boardRoutes.filter(r => {
+      if (r.status === 'fechado' || isRouteClosed(r.routeMap, r.routeDate)) return false;
+      if (isBoardAwaitingConciliation(r.routeMap, r.routeDate)) return false;
+      return true;
+    });
 
     const standaloneActiveAudits = audits.filter(a => {
       if (a.status !== 'em_aberto' && a.status !== 'reconferencia') return false;
       if (!a.reopened && (a.pdfDownloaded || a.surplusFlowStatus === 'BAIXADO')) return false;
+      if (monitorOnlySelectedDay && getAuditBoardDate(a) !== effectiveMonitorDate) return false;
       const aNorm = normalizeMapCode(a.routeMap).toUpperCase();
       const isDirectlyInWorking = workingRoutes.some(r => normalizeMapCode(r.routeMap).toUpperCase() === aNorm);
       return !isDirectlyInWorking;
     });
 
-    const totalWorking = workingRoutes.filter(r => r.status === 'conferindo' || r.status === 'reconferir').length + standaloneActiveAudits.length;
+    const totalWorking = workingRoutes.filter(r => r.status === 'conferindo' || r.status === 'reconferir' || r.status === 'em_analise').length + standaloneActiveAudits.length;
     const totalPending = workingRoutes.filter(r => r.status === 'pendente' || !r.status).length;
-    const totalWaiting = pendingAudits.length;
-    const totalReconciled = audits.filter(a => (a.status === 'finalizado_ok' || a.status === 'finalizado_divergente') && !a.reopeningRequested).length;
+    const totalWaiting = boardPendingAudits.length;
+    const totalReconciled = boardReconciledAudits.length;
 
     const totalCalculated = totalWorking + totalPending + totalWaiting + totalReconciled;
     const pendingPct = totalCalculated > 0 ? (totalPending / totalCalculated) * 100 : 0;
@@ -4796,7 +4889,7 @@ export default function FiscalView({
       waitingPct,
       reconciledPct
     };
-  }, [importedRoutes, audits, pendingAudits]);
+  }, [boardRoutes, audits, boardPendingAudits, boardReconciledAudits, monitorOnlySelectedDay, effectiveMonitorDate]);
 
   const getDriverName = (id?: string, auditMap?: string) => {
     if (!id) return '';
@@ -9640,12 +9733,60 @@ export default function FiscalView({
 
               return (
                 <div className="bg-white rounded-xl border border-slate-200 shadow-sm p-6 space-y-4">
-                  <div className="flex justify-between items-center pb-2 border-b border-slate-100">
-                    <h3 className="font-sans font-bold text-slate-900 text-sm uppercase flex items-center space-x-2">
-                      <SlidersHorizontal className="h-5 w-5 text-indigo-600 animate-spin-slow" />
-                      <span>Monitoramento Integrado de Processos</span>
-                    </h3>
-                    <span className="text-xxs font-mono text-slate-400 font-bold uppercase">Tempo Real</span>
+                  <div className="flex flex-wrap justify-between items-center gap-2 pb-2 border-b border-slate-100">
+                    <div className="flex items-center space-x-2 flex-wrap">
+                      <h3 className="font-sans font-bold text-slate-900 text-sm uppercase flex items-center space-x-2">
+                        <SlidersHorizontal className="h-5 w-5 text-indigo-600 animate-spin-slow" />
+                        <span>Monitoramento Integrado de Processos</span>
+                      </h3>
+                      {monitorOnlySelectedDay && (
+                        <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 border border-slate-200 font-mono">
+                          Dia: {effectiveMonitorDate ? effectiveMonitorDate.split('-').reverse().join('/') : '--'}
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <input
+                        type="date"
+                        value={effectiveMonitorDate}
+                        onChange={(e) => {
+                          if (e.target.value) {
+                            setMonitorDate(e.target.value);
+                            setMonitorDateManuallyPicked(true);
+                            setMonitorOnlySelectedDay(true);
+                          }
+                        }}
+                        className="text-[10px] font-mono font-bold px-2 py-1 rounded-lg bg-slate-50 border border-slate-200 text-slate-700 cursor-pointer"
+                        title="Filtrar registros pela data da rota"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setMonitorOnlySelectedDay(prev => !prev)}
+                        className={`text-[10px] font-bold px-2.5 py-1 rounded-lg border transition cursor-pointer ${
+                          monitorOnlySelectedDay
+                            ? 'bg-slate-900 text-white border-slate-900 hover:bg-slate-800'
+                            : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                        }`}
+                        title={monitorOnlySelectedDay ? 'Mostrar mapas de todos os dias' : 'Filtrar apenas mapas do dia selecionado'}
+                      >
+                        {monitorOnlySelectedDay
+                          ? (hiddenPreviousDayCount > 0 ? `Só do Dia (Ver +${hiddenPreviousDayCount} antigos)` : 'Só do Dia')
+                          : 'Todos os Dias'}
+                      </button>
+                      {onRefreshMaps && (
+                        <button
+                          type="button"
+                          onClick={handleRefreshQueue}
+                          disabled={isRefreshingMaps}
+                          className="text-[10px] font-bold px-2.5 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 flex items-center space-x-1 transition cursor-pointer disabled:opacity-60"
+                          title="Buscar mapas e conferências mais recentes agora"
+                        >
+                          <RefreshCw className={`h-3 w-3 ${isRefreshingMaps ? 'animate-spin' : ''}`} />
+                          <span>{isRefreshingMaps ? 'Atualizando...' : 'Atualizar Fila'}</span>
+                        </button>
+                      )}
+                      <span className="text-xxs font-mono text-slate-400 font-bold uppercase hidden sm:inline">Tempo Real</span>
+                    </div>
                   </div>
 
                   <div className="space-y-4">
@@ -9716,32 +9857,27 @@ export default function FiscalView({
             {/* Three-Column Board */}
             <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
               
-              {/* Column 1: Sendo Trabalhados / Em Aberto */}
+              {/* Column 1: Sendo Trabalhados / Em Aberto (scoped to selected day) */}
               {(() => {
-                const isAwaitingConciliation = (mapCode: string, routeDate?: string) => {
-                  const normR = normalizeMapCode(mapCode).toUpperCase();
-                  const upperR = mapCode.trim().toUpperCase();
-                  return pendingAudits.some(a => {
-                    if (routeDate) {
-                      const aDate = a.arrivalDate || a.routeDate || a.endTime?.split('T')[0] || a.startTime?.split('T')[0];
-                      if (aDate && aDate !== routeDate) return false;
-                    }
-                    const normA = normalizeMapCode(a.routeMap).toUpperCase();
-                    const upperA = a.routeMap.trim().toUpperCase();
-                    return normA === normR || upperA === upperR || (a.unifiedMaps && a.unifiedMaps.some(m => normalizeMapCode(m).toUpperCase() === normR || m.trim().toUpperCase() === upperR));
-                  });
+                // Only show maps from the selected day when monitorOnlySelectedDay is active
+                const statusOrder: Record<string, number> = {
+                  conferindo: 0,
+                  reconferir: 1,
+                  em_analise: 2,
+                  pendente: 3
                 };
-
-                const workingRoutes = importedRoutes.filter(r => 
-                  r.status !== 'fechado' && 
-                  r.status !== 'em_analise' && 
-                  !isRouteClosed(r.routeMap, r.routeDate) &&
-                  !isAwaitingConciliation(r.routeMap, r.routeDate)
-                );
+                const workingRoutes = boardRoutes
+                  .filter(r => {
+                    if (r.status === 'fechado' || isRouteClosed(r.routeMap, r.routeDate)) return false;
+                    if (isBoardAwaitingConciliation(r.routeMap, r.routeDate)) return false;
+                    return true;
+                  })
+                  .sort((a, b) => (statusOrder[a.status || 'pendente'] ?? 4) - (statusOrder[b.status || 'pendente'] ?? 4));
 
                 const standaloneActiveAudits = audits.filter(a => {
                   if (a.status !== 'em_aberto' && a.status !== 'reconferencia') return false;
                   if (!a.reopened && (a.pdfDownloaded || a.surplusFlowStatus === 'BAIXADO')) return false;
+                  if (monitorOnlySelectedDay && getAuditBoardDate(a) !== effectiveMonitorDate) return false;
                   const aNorm = normalizeMapCode(a.routeMap).toUpperCase();
                   const isDirectlyInWorking = workingRoutes.some(r => normalizeMapCode(r.routeMap).toUpperCase() === aNorm);
                   return !isDirectlyInWorking;
@@ -9781,8 +9917,8 @@ export default function FiscalView({
                               badgeColor = "bg-amber-100 text-amber-800 border-amber-200 animate-pulse";
                               statusText = "Conferindo";
                             } else if (isEmAnalise) {
-                              badgeColor = "bg-emerald-100 text-emerald-800 border-emerald-200";
-                              statusText = "Em Análise";
+                              badgeColor = "bg-rose-100 text-rose-800 border-rose-300";
+                              statusText = "Aguardando Auditoria";
                             } else if (isReconferir) {
                               badgeColor = "bg-purple-100 text-purple-800 border-purple-200 animate-pulse";
                               statusText = "Pedida Recontagem";
@@ -9877,6 +10013,11 @@ export default function FiscalView({
                                 <div className="text-slate-500 space-y-0.5 pt-1 border-t border-slate-100">
                                   <div><strong>Motorista:</strong> {getDriverName(route.driverId)}</div>
                                   <div className="text-[9px]">Importado: {new Date(route.importedAt).toLocaleTimeString('pt-BR')}</div>
+                                  {isEmAnalise && (
+                                    <div className="mt-1 p-1.5 rounded-lg bg-rose-50 border border-rose-200 text-rose-800 text-[9px] font-semibold">
+                                      Status alterado para envio, mas a aferição física ainda não chegou nesta tela. Peça para atualizar ou reenviar pelo conferente.
+                                    </div>
+                                  )}
                                 </div>
                               </div>
                             );
@@ -9934,18 +10075,33 @@ export default function FiscalView({
                     <ShieldAlert className="h-4.5 w-4.5 text-indigo-600 animate-pulse" />
                     <span>Aguardando Conciliação</span>
                   </h3>
-                  <span className="bg-indigo-100 text-indigo-800 text-xxs font-extrabold px-2 py-0.5 rounded-full font-mono">
-                    {pendingAudits.length} rotas
-                  </span>
+                  <div className="flex items-center space-x-2">
+                    {onRefreshMaps && (
+                      <button
+                        type="button"
+                        onClick={handleRefreshQueue}
+                        disabled={isRefreshingMaps}
+                        className="p-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 cursor-pointer disabled:opacity-60"
+                        title="Atualizar fila de conciliação"
+                      >
+                        <RefreshCw className={`h-3.5 w-3.5 ${isRefreshingMaps ? 'animate-spin' : ''}`} />
+                      </button>
+                    )}
+                    <span className="bg-indigo-100 text-indigo-800 text-xxs font-extrabold px-2 py-0.5 rounded-full font-mono">
+                      {boardPendingAudits.length} rotas
+                    </span>
+                  </div>
                 </div>
 
                 <div className="space-y-3 max-h-[450px] overflow-y-auto pr-1">
-                  {pendingAudits.length === 0 ? (
+                  {boardPendingAudits.length === 0 ? (
                     <div className="text-center py-8 text-xxs italic text-slate-400 bg-slate-50 border border-dashed rounded-lg">
-                      Nenhuma conferência física aguardando conciliação.
+                      {monitorOnlySelectedDay
+                        ? 'Nenhuma conferência física deste dia aguardando conciliação.'
+                        : 'Nenhuma conferência física aguardando conciliação.'}
                     </div>
                   ) : (
-                    pendingAudits.map((audit) => {
+                    boardPendingAudits.map((audit) => {
                       const wasReaudited = (audit.history || []).some(h => h.action.includes('Reconferência'));
                       return (
                         <div key={audit.id} className={`p-3 rounded-xl border hover:border-indigo-300 transition-all space-y-2.5 text-xxs flex flex-col justify-between ${
@@ -10106,17 +10262,17 @@ export default function FiscalView({
                     <span>Dados Baixa Hoje</span>
                   </h3>
                   <span className="bg-emerald-100 text-emerald-800 text-xxs font-extrabold px-2 py-0.5 rounded-full font-mono">
-                    {audits.filter(a => a.status === 'finalizado_ok' || a.status === 'finalizado_divergente').length} rotas
+                    {boardReconciledAudits.length} rotas
                   </span>
                 </div>
 
                 <div className="space-y-3 max-h-[450px] overflow-y-auto pr-1">
                   {(() => {
-                    const reconciledToday = audits.filter(a => a.status === 'finalizado_ok' || a.status === 'finalizado_divergente');
+                    const reconciledToday = boardReconciledAudits;
                     if (reconciledToday.length === 0) {
                       return (
                         <div className="text-center py-8 text-xxs italic text-slate-400 bg-slate-50 border border-dashed rounded-lg">
-                          Nenhuma rota baixada hoje.
+                          Nenhuma rota baixada {monitorOnlySelectedDay ? 'neste dia' : 'registrada'}.
                         </div>
                       );
                     }
