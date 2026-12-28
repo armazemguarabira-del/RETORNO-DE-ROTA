@@ -616,6 +616,47 @@ async function startServer() {
   app.get("/api/health", (req, res) => {
     res.json({ status: "ok", timestamp: (/* @__PURE__ */ new Date()).toISOString() });
   });
+  const SERVER_BUILD_ID = (() => {
+    try {
+      const distIndex = import_path.default.join(process.cwd(), "dist", "index.html");
+      if (import_fs.default.existsSync(distIndex)) {
+        const stat = import_fs.default.statSync(distIndex);
+        return `prod_${Math.floor(stat.mtimeMs).toString(36)}_${stat.size.toString(36)}`;
+      }
+    } catch {
+    }
+    return `dev_${Date.now().toString(36)}`;
+  })();
+  app.get("/api/version", (_req, res) => {
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+    res.setHeader("Pragma", "no-cache");
+    res.setHeader("Expires", "0");
+    res.json({ version: SERVER_BUILD_ID, timestamp: (/* @__PURE__ */ new Date()).toISOString() });
+  });
+  app.get("/api/maps-live", (_req, res) => {
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+    res.setHeader("Pragma", "no-cache");
+    res.setHeader("Expires", "0");
+    const cutoff = new Date(Date.now() - 3 * 24 * 60 * 60 * 1e3).toISOString().slice(0, 10);
+    const allAudits = Array.isArray(currentDb?.audits) ? currentDb.audits : [];
+    const activeAudits = allAudits.filter((a) => {
+      if (!a) return false;
+      if (a.status === "em_aberto" || a.status === "reconferencia" || a.status === "conferido_fisico" || a.status === "recontagem_finalizada" || a.reopened === true || a.reopeningRequested === true) {
+        return true;
+      }
+      const d = String(a.routeDate || a.arrivalDate || a.endTime || a.startTime || "").slice(0, 10);
+      return Boolean(d && d >= cutoff);
+    });
+    res.json({
+      success: true,
+      version: SERVER_BUILD_ID,
+      serverTime: (/* @__PURE__ */ new Date()).toISOString(),
+      _explicitlyReset: currentDb?._explicitlyReset === true,
+      importedRoutes: Array.isArray(currentDb?.importedRoutes) ? currentDb.importedRoutes : [],
+      returnForecasts: Array.isArray(currentDb?.returnForecasts) ? currentDb.returnForecasts : [],
+      activeAudits
+    });
+  });
   app.get("/api/db", (req, res) => {
     res.json({ success: true, db: currentDb });
   });
