@@ -376,7 +376,7 @@ function mergeIncrementalDbUpdate(currentRaw = {}, incomingRaw = {}) {
         return;
       }
       if (isAuditClosedLike(ex) && !isAuditClosedLike(inc)) {
-        const reopenTs = inc.reopeningRequestDate || inc.reopenedAt || inc.updatedAt || "";
+        const reopenTs = inc.reopened ? inc.reopenedAt || inc.updatedAt || inc.reopeningRequestDate || "" : inc.reopeningRequestDate || inc.updatedAt || inc.reopenedAt || "";
         const closeTs = ex.closedAt || ex.endTime || ex.updatedAt || "";
         if (!((inc.reopeningRequested || inc.reopened) && (!closeTs || !reopenTs || reopenTs >= closeTs))) {
           resultMap.set(inc.id, ex);
@@ -443,9 +443,13 @@ function mergeIncrementalDbUpdate(currentRaw = {}, incomingRaw = {}) {
       const exUp = ex.updatedAt || ex.importedAt || "";
       const incUp = inc.updatedAt || inc.importedAt || "";
       if (incRank > exRank || incUp && exUp && incUp > exUp || incRank === exRank && (!exUp || incUp >= exUp)) {
+        const keepExistingPernoite = ex.isPernoite === true && inc.isPernoite === void 0;
         routeMapByKey.set(k, {
           ...ex,
           ...inc,
+          isPernoite: keepExistingPernoite ? true : inc.isPernoite,
+          isBlitz: keepExistingPernoite ? false : inc.isBlitz,
+          descarregamentoStatus: keepExistingPernoite && ex.descarregamentoStatus === "PERNOITE" ? "PERNOITE" : inc.descarregamentoStatus ?? ex.descarregamentoStatus,
           // Keep higher status unless incoming explicitly carries a newer timestamp for the transition
           status: incRank >= exRank || incUp && exUp && incUp > exUp ? inc.status : ex.status
         });
