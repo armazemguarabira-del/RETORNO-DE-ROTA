@@ -304,6 +304,7 @@ interface FiscalViewProps {
   vales?: Vale[];
   onSaveVales?: (vales: Vale[]) => void;
   activeTab?: string;
+  onTabChange?: (tab: string) => void;
   onResetPlatformData?: (skipConfirmation?: boolean) => void;
   returnForecasts?: ReturnForecast[];
   onSaveForecasts?: (forecasts: ReturnForecast[]) => void;
@@ -855,6 +856,7 @@ export default function FiscalView({
   vales = [],
   onSaveVales,
   activeTab = 'reconciliacao',
+  onTabChange,
   onResetPlatformData,
   returnForecasts = [],
   onSaveForecasts,
@@ -4420,60 +4422,111 @@ export default function FiscalView({
       }
 
       const nowISO = new Date().toISOString();
-      let mergedRoutes = [...importedRoutes];
-      if (isMerge) {
-        // Merge mode
-        parsedRoutes.forEach(newR => {
-          const existingIdx = mergedRoutes.findIndex(r => r.routeMap.trim().toUpperCase() === newR.routeMap.trim().toUpperCase() && (r.routeDate || '') === (newR.routeDate || ''));
-          if (existingIdx >= 0) {
-            const currentRoute = mergedRoutes[existingIdx];
-            const isPendente = currentRoute.status === 'pendente';
-            mergedRoutes[existingIdx] = {
-              ...currentRoute,
-              plate: newR.plate || currentRoute.plate,
-              driverId: newR.driverId || currentRoute.driverId,
-              driverName: newR.driverName || (currentRoute as any).driverName,
-              itemsCount: isPendente ? 0 : currentRoute.itemsCount,
-              items: isPendente ? [] : currentRoute.items,
-              updatedAt: nowISO
-            };
-          } else {
-            mergedRoutes.push(newR);
-          }
+      const normalizeDateKey = (val?: string) => String(val || '').trim().slice(0, 10);
+      const existingPernoiteKeys = buildActivePernoiteKeys(importedRoutes || [], returnForecasts, audits);
+      const pernoiteMapsFromForecastOrAudit = new Set<string>();
+      (returnForecasts || []).forEach(f => {
+        if (!f || !isForecastActivePernoite(f, audits, importedRoutes || [])) return;
+        const nm = f.routeMap ? normalizeMapCode(f.routeMap).toUpperCase() : '';
+        if (nm) pernoiteMapsFromForecastOrAudit.add(nm);
+      });
+      (audits || []).forEach(a => {
+        if (!a || !a.isPernoite) return;
+        const isClosed = (a.status === 'finalizado_ok' || a.status === 'finalizado_divergente') && !a.reopeningRequested;
+        if (isClosed) return;
+        const nm = a.routeMap ? normalizeMapCode(a.routeMap).toUpperCase() : '';
+        if (nm) pernoiteMapsFromForecastOrAudit.add(nm);
+        (a.unifiedMaps || []).forEach(um => {
+          const nUm = normalizeMapCode(um).toUpperCase();
+          if (nUm) pernoiteMapsFromForecastOrAudit.add(nUm);
         });
-      } else {
-        // Standard overwrite if same routeMap and routeDate
-        parsedRoutes.forEach(newR => {
-          const duplicateIdx = mergedRoutes.findIndex(r => r.routeMap.trim().toUpperCase() === newR.routeMap.trim().toUpperCase() && r.routeDate === newR.routeDate);
-          if (duplicateIdx >= 0) {
-            const currentRoute = mergedRoutes[duplicateIdx];
-            const isPendente = currentRoute.status === 'pendente';
-            mergedRoutes[duplicateIdx] = {
-              ...currentRoute,
-              plate: newR.plate || currentRoute.plate,
-              driverId: newR.driverId || currentRoute.driverId,
-              driverName: newR.driverName || (currentRoute as any).driverName,
-              itemsCount: isPendente ? 0 : currentRoute.itemsCount,
-              items: isPendente ? [] : currentRoute.items,
-              updatedAt: nowISO
-            };
-          } else {
-            mergedRoutes.push(newR);
-          }
-        });
-      }
+      });
 
-      // Automatically assign circular Blitz de Refugo (2x) to imported routes for active date
-      const activeDateRoutes = mergedRoutes.filter(r => 
-        r.routeDate === routeImportDate || 
-        (!r.routeDate && r.importedAt && r.importedAt.startsWith(routeImportDate))
-      );
-      const currentBlitz = activeDateRoutes.filter(r => r.isBlitz);
+      let mergedRoutes = [...(importedRoutes || [])];
+      let addedCount = 0;
+      let updatedCount = 0;
+      let pernoitePreservedCount = 0;
+
+      // Always sum imported maps with existing maps (never drop or overwrite active pernoite maps)
+      parsedRoutes.forEach(newR => {
+        const newNormMap = normalizeMapCode(newR.routeMap).toUpperCase();
+        const newNormDate = normalizeDateKey(newR.routeDate);
+
+        // 1. Exact match by normalized map code + route date
+        let existingIdx = mergedRoutes.findIndex(r =>
+          normalizeMapCode(r.routeMap).toUpperCase() === newNormMap &&
+          normalizeDateKey(r.routeDate) === newNormDate
+        );
+
+        // 2. Fallback: if importing without losing an already-open pernoite route of the same map code
+        if (existingIdx === -1) {
+          existingIdx = mergedRoutes.findIndex(r => {
+            if (normalizeMapCode(r.routeMap).toUpperCase() !== newNormMap) return false;
+            const isClosed = r.status === 'fechado' || isRouteClosed(r.routeMap, r.routeDate);
+            if (isClosed) return false;
+            return isRoutePernoiteActive(r, existingPernoiteKeys);
+          });
+        }
+
+        if (existingIdx >= 0) {
+          const currentRoute = mergedRoutes[existingIdx];
+          const existingIsPernoite = isRoutePernoiteActive(currentRoute, existingPernoiteKeys);
+          const isPendente = currentRoute.status === 'pendente';
+          mergedRoutes[existingIdx] = {
+            ...currentRoute,
+            plate: newR.plate || currentRoute.plate,
+            driverId: newR.driverId || currentRoute.driverId,
+            driverName: newR.driverName || (currentRoute as any).driverName,
+            isPernoite: existingIsPernoite ? true : currentRoute.isPernoite,
+            isBlitz: existingIsPernoite ? false : currentRoute.isBlitz,
+            descarregamentoStatus: existingIsPernoite ? 'PERNOITE' : currentRoute.descarregamentoStatus,
+            itemsCount: (isPendente && !existingIsPernoite) ? 0 : currentRoute.itemsCount,
+            items: (isPendente && !existingIsPernoite) ? [] : currentRoute.items,
+            updatedAt: nowISO
+          };
+          updatedCount += 1;
+          if (existingIsPernoite) pernoitePreservedCount += 1;
+        } else {
+          const inheritPernoite = pernoiteMapsFromForecastOrAudit.has(newNormMap);
+          mergedRoutes.push(
+            inheritPernoite
+              ? {
+                  ...newR,
+                  isPernoite: true,
+                  isBlitz: false,
+                  descarregamentoStatus: 'PERNOITE' as any,
+                  updatedAt: nowISO
+                }
+              : newR
+          );
+          addedCount += 1;
+          if (inheritPernoite) pernoitePreservedCount += 1;
+        }
+      });
+
+      const postMergePernoiteKeys = buildActivePernoiteKeys(mergedRoutes, returnForecasts, audits);
+      const totalActivePernoite = mergedRoutes.filter(r => {
+        const isClosed = r.status === 'fechado' || isRouteClosed(r.routeMap, r.routeDate);
+        return !isClosed && isRoutePernoiteActive(r, postMergePernoiteKeys);
+      }).length;
+
+      // Automatically assign circular Blitz de Refugo (2x) only to non-pernoite routes of the active date
+      const isRouteOnImportDate = (r: ImportedRoute) => {
+        const rd = normalizeDateKey(r.routeDate);
+        return rd === routeImportDate || (!rd && Boolean(r.importedAt && r.importedAt.startsWith(routeImportDate)));
+      };
+      const activeDateRoutes = mergedRoutes.filter(isRouteOnImportDate);
+      const currentBlitz = activeDateRoutes.filter(r => r.isBlitz && !isRoutePernoiteActive(r, postMergePernoiteKeys));
       const drawnBlitzMaps = selectCircularBlitzRoutes(activeDateRoutes, returnForecasts, currentBlitz, audits);
 
       mergedRoutes = mergedRoutes.map(r => {
-        const isThisDate = r.routeDate === routeImportDate || (!r.routeDate && r.importedAt && r.importedAt.startsWith(routeImportDate));
-        if (isThisDate) {
+        if (isRoutePernoiteActive(r, postMergePernoiteKeys)) {
+          if (r.isBlitz) {
+            return { ...r, isBlitz: false, updatedAt: nowISO };
+          }
+          return r;
+        }
+        if (isRouteOnImportDate(r)) {
           const nextBlitz = drawnBlitzMaps.includes(r.routeMap);
           if (Boolean(r.isBlitz) !== nextBlitz) {
             return { ...r, isBlitz: nextBlitz, updatedAt: nowISO };
@@ -4486,10 +4539,10 @@ export default function FiscalView({
         onSaveImportedRoutes(mergedRoutes);
       }
 
-      // Sync forecast driver names
+      // Sync forecast driver names without altering tripStatus (pernoitam preserved)
       if (onSaveForecasts && returnForecasts.length > 0) {
         const updatedForecasts = returnForecasts.map(f => {
-          const matchedRoute = mergedRoutes.find(r => r.routeMap.toUpperCase() === f.routeMap.toUpperCase());
+          const matchedRoute = mergedRoutes.find(r => normalizeMapCode(r.routeMap).toUpperCase() === normalizeMapCode(f.routeMap).toUpperCase());
           if (matchedRoute) {
             const dObj = currentDrivers.find(d => d.id === matchedRoute.driverId);
             return dObj ? { ...f, driverName: dObj.name } : f;
@@ -4499,7 +4552,16 @@ export default function FiscalView({
         onSaveForecasts(updatedForecasts);
       }
 
-      alert(`Sucesso! ${isMerge ? 'Mesclados' : 'Importados'} ${parsedRoutes.length} mapas para a data ${new Date(routeImportDate + 'T00:00:00').toLocaleDateString('pt-BR')}.`);
+      const dateLabel = new Date(routeImportDate + 'T00:00:00').toLocaleDateString('pt-BR');
+      const summaryParts = [
+        `Sucesso! Relatório processado para ${dateLabel}:`,
+        `• ${addedCount} novo(s) mapa(s) somado(s)`,
+        `• ${updatedCount} mapa(s) já existente(s) atualizado(s)`
+      ];
+      if (totalActivePernoite > 0) {
+        summaryParts.push(`• ${totalActivePernoite} mapa(s) em PERNOITE preservado(s) e somado(s) na tela${pernoitePreservedCount > 0 ? ` (${pernoitePreservedCount} mantido(s) intacto(s) no cruzamento)` : ''}`);
+      }
+      alert(summaryParts.join('\n'));
     };
     reader.readAsText(file);
   };
@@ -4810,16 +4872,97 @@ export default function FiscalView({
     return latestAnyDate || today;
   }, [importedRoutes, monitorDate, monitorDateManuallyPicked]);
 
-  // Scoped routes & audits for the Monitoramento Integrado de Processos board
+  // Compute the previous calendar day (YYYY-MM-DD) relative to effectiveMonitorDate (e.g. 2026-12-28 for 2026-12-29)
+  const previousMonitorDate = React.useMemo(() => {
+    if (!effectiveMonitorDate || !/^\d{4}-\d{2}-\d{2}$/.test(effectiveMonitorDate)) return '';
+    const [y, m, d] = effectiveMonitorDate.split('-').map(Number);
+    const dt = new Date(y, m - 1, d);
+    dt.setDate(dt.getDate() - 1);
+    const py = dt.getFullYear();
+    const pm = String(dt.getMonth() + 1).padStart(2, '0');
+    const pd = String(dt.getDate()).padStart(2, '0');
+    return `${py}-${pm}-${pd}`;
+  }, [effectiveMonitorDate]);
+
+  // Scoped pernoite keys strictly from the selected day and previous day (prevents old routes with reused truck plates from being flagged as pernoite)
+  const activeBoardPernoiteKeys = React.useMemo(() => {
+    const recentRoutes = (importedRoutes || []).filter(r => {
+      const d = getRouteBoardDate(r);
+      return d === effectiveMonitorDate || (previousMonitorDate && d === previousMonitorDate);
+    });
+    const recentAudits = (audits || []).filter(a => {
+      const d = getAuditBoardDate(a);
+      return d === effectiveMonitorDate || (previousMonitorDate && d === previousMonitorDate);
+    });
+    const recentForecasts = (returnForecasts || []).filter(f => {
+      const fd = String((f as any).routeDate || (f as any).expectedDate || (f as any).date || '').trim().slice(0, 10);
+      if (!fd) return true;
+      return fd === effectiveMonitorDate || (previousMonitorDate && fd === previousMonitorDate);
+    });
+    return buildActivePernoiteKeys(recentRoutes, recentForecasts, recentAudits);
+  }, [importedRoutes, returnForecasts, audits, effectiveMonitorDate, previousMonitorDate]);
+
+  const isBoardRoutePernoite = (r: ImportedRoute): boolean => {
+    if (!r) return false;
+    if (r.isPernoite === true) return true;
+    const normMap = r.routeMap ? normalizeMapCode(r.routeMap).toUpperCase() : '';
+    if (normMap && activeBoardPernoiteKeys.maps.has(normMap)) return true;
+    const rd = getRouteBoardDate(r);
+    const isRecent = rd === effectiveMonitorDate || (Boolean(previousMonitorDate) && rd === previousMonitorDate);
+    if (isRecent) {
+      const plateUp = (r.plate || '').trim().toUpperCase();
+      if (plateUp && activeBoardPernoiteKeys.plates.has(plateUp)) return true;
+    }
+    return false;
+  };
+
   const boardRoutes = React.useMemo(() => {
     if (!monitorOnlySelectedDay) return importedRoutes || [];
-    return (importedRoutes || []).filter(r => getRouteBoardDate(r) === effectiveMonitorDate);
-  }, [importedRoutes, monitorOnlySelectedDay, effectiveMonitorDate]);
+    return (importedRoutes || []).filter(r => {
+      const rd = getRouteBoardDate(r);
+      if (rd === effectiveMonitorDate) return true;
+      // Only include open pernoite maps from the immediately preceding day (e.g. 28/12 when today is 29/12)
+      if (!previousMonitorDate || rd !== previousMonitorDate) return false;
+      const isClosed = r.status === 'fechado' || isRouteClosed(r.routeMap, r.routeDate);
+      return !isClosed && isBoardRoutePernoite(r);
+    });
+  }, [importedRoutes, audits, activeBoardPernoiteKeys, monitorOnlySelectedDay, effectiveMonitorDate, previousMonitorDate]);
+
+  const isBoardAuditPernoite = (a: AuditSession): boolean => {
+    if (!a) return false;
+    if (a.isPernoite === true) return true;
+    const normMap = normalizeMapCode(a.routeMap || '').toUpperCase();
+    if (normMap && activeBoardPernoiteKeys.maps.has(normMap)) return true;
+    const ad = getAuditBoardDate(a);
+    const isRecent = ad === effectiveMonitorDate || (Boolean(previousMonitorDate) && ad === previousMonitorDate);
+    if (isRecent) {
+      const plateUp = (a.plate || '').trim().toUpperCase();
+      if (plateUp && activeBoardPernoiteKeys.plates.has(plateUp)) return true;
+    }
+    return false;
+  };
 
   const boardPendingAudits = React.useMemo(() => {
-    if (!monitorOnlySelectedDay) return pendingAudits;
-    return pendingAudits.filter(a => getAuditBoardDate(a) === effectiveMonitorDate);
-  }, [pendingAudits, monitorOnlySelectedDay, effectiveMonitorDate]);
+    const sortReopenedFirst = (list: AuditSession[]) =>
+      [...list].sort((a, b) => {
+        if (Boolean(a.reopened) !== Boolean(b.reopened)) return a.reopened ? -1 : 1;
+        return 0;
+      });
+    if (!monitorOnlySelectedDay) return sortReopenedFirst(pendingAudits);
+    return sortReopenedFirst(
+      pendingAudits.filter(a => {
+        // Reopened maps MUST always appear in Conferência Fiscal regardless of original route date
+        if (a.reopened === true) return true;
+        const ad = getAuditBoardDate(a);
+        if (ad === effectiveMonitorDate) return true;
+        // Keep open pernoite physical conferences from the previous day waiting for fiscal reconciliation
+        if (previousMonitorDate && ad === previousMonitorDate && isBoardAuditPernoite(a)) {
+          return true;
+        }
+        return false;
+      })
+    );
+  }, [pendingAudits, activeBoardPernoiteKeys, monitorOnlySelectedDay, effectiveMonitorDate, previousMonitorDate]);
 
   const boardReconciledAudits = React.useMemo(() => {
     const finished = audits.filter(a => (a.status === 'finalizado_ok' || a.status === 'finalizado_divergente') && !a.reopeningRequested);
@@ -4831,9 +4974,12 @@ export default function FiscalView({
     if (!monitorOnlySelectedDay) return 0;
     return (importedRoutes || []).filter(r => {
       if (r.status === 'fechado' || isRouteClosed(r.routeMap, r.routeDate)) return false;
-      return getRouteBoardDate(r) !== effectiveMonitorDate;
+      const rd = getRouteBoardDate(r);
+      if (rd === effectiveMonitorDate) return false;
+      if (previousMonitorDate && rd === previousMonitorDate && isBoardRoutePernoite(r)) return false;
+      return true;
     }).length;
-  }, [importedRoutes, audits, monitorOnlySelectedDay, effectiveMonitorDate]);
+  }, [importedRoutes, audits, activeBoardPernoiteKeys, monitorOnlySelectedDay, effectiveMonitorDate, previousMonitorDate]);
 
   const isBoardAwaitingConciliation = (mapCode: string, routeDate?: string) => {
     const normR = normalizeMapCode(mapCode).toUpperCase();
@@ -4861,7 +5007,12 @@ export default function FiscalView({
     const standaloneActiveAudits = audits.filter(a => {
       if (a.status !== 'em_aberto' && a.status !== 'reconferencia') return false;
       if (!a.reopened && (a.pdfDownloaded || a.surplusFlowStatus === 'BAIXADO')) return false;
-      if (monitorOnlySelectedDay && getAuditBoardDate(a) !== effectiveMonitorDate) return false;
+      if (monitorOnlySelectedDay) {
+        const ad = getAuditBoardDate(a);
+        const isToday = ad === effectiveMonitorDate;
+        const isPrevDayPernoite = Boolean(previousMonitorDate && ad === previousMonitorDate && isBoardAuditPernoite(a));
+        if (!a.reopened && !isToday && !isPrevDayPernoite) return false;
+      }
       const aNorm = normalizeMapCode(a.routeMap).toUpperCase();
       const isDirectlyInWorking = workingRoutes.some(r => normalizeMapCode(r.routeMap).toUpperCase() === aNorm);
       return !isDirectlyInWorking;
@@ -6121,6 +6272,8 @@ export default function FiscalView({
               ...audit,
               status: 'conferido_fisico' as const,
               reopeningRequested: false,
+              reopeningRequestDate: undefined,
+              reopeningRequestUser: undefined,
               reopened: true,
               reopenedAt: now,
               reopenedBy: currentUser.name,
@@ -6160,17 +6313,18 @@ export default function FiscalView({
         if (onSaveImportedRoutes && importedRoutes) {
           const targetNorm = normalizeMapCode(targetAudit.routeMap).toUpperCase();
           const targetUpper = targetAudit.routeMap.trim().toUpperCase();
+          const targetDateNorm = getAuditBoardDate(targetAudit);
           nextRoutes = importedRoutes.map(r => {
             const rNorm = normalizeMapCode(r.routeMap).toUpperCase();
             const rUpper = r.routeMap.trim().toUpperCase();
-            const isMatched = rNorm === targetNorm || rUpper === targetUpper ||
+            const isMapMatched = rNorm === targetNorm || rUpper === targetUpper ||
               (targetAudit.unifiedMaps && targetAudit.unifiedMaps.some(m => normalizeMapCode(m).toUpperCase() === rNorm || m.trim().toUpperCase() === rUpper));
-            if (isMatched) {
-              const updatedRoute: ImportedRoute = { ...r, status: 'em_analise' as const, updatedAt: now };
-              matchedUpdatedRoutes.push(updatedRoute);
-              return updatedRoute;
-            }
-            return r;
+            if (!isMapMatched) return r;
+            const rDateNorm = getRouteBoardDate(r);
+            if (targetDateNorm && rDateNorm && rDateNorm !== targetDateNorm) return r;
+            const updatedRoute: ImportedRoute = { ...r, status: 'em_analise' as const, updatedAt: now };
+            matchedUpdatedRoutes.push(updatedRoute);
+            return updatedRoute;
           });
         }
 
@@ -6192,13 +6346,12 @@ export default function FiscalView({
           await saveTargetedBatchToFirestore(batchOps, 6000);
         }
 
-        const currentSelected = updatedAudits.find(a => a.id === auditId);
-        if (currentSelected) {
-          setSelectedHistoryAudit(currentSelected);
+        setSelectedHistoryAudit(null);
+        if (onTabChange) {
+          onTabChange('reconciliacao');
         }
-
         setReopeningJustificationText('');
-        alert(`O mapa ${targetAudit.routeMap} foi reaberto com sucesso e retornou para "Aguardando Conciliação"!`);
+        alert(`O mapa ${targetAudit.routeMap} foi reaberto com sucesso e já está no topo de "Aguardando Conciliação"!`);
       }
     );
   };
@@ -7395,7 +7548,10 @@ export default function FiscalView({
           closedAt: now,
           baixaConcluida: true,
           reopened: false,
+          reopenedAt: undefined,
           reopeningRequested: false,
+          reopeningRequestDate: undefined,
+          reopeningRequestUser: undefined,
           reopeningJustification: undefined,
           surplusFlowStatus: activeSession.reopened ? undefined : activeSession.surplusFlowStatus,
           surplusActionStatus: activeSession.reopened ? undefined : activeSession.surplusActionStatus,
@@ -7428,7 +7584,7 @@ export default function FiscalView({
         const { filename, doc } = pdfRes;
 
         // Prepare payload data
-        const activeDate = activeSession.routeDate || activeSession.arrivalDate || activeSession.endTime?.split('T')[0] || activeSession.startTime?.split('T')[0];
+        const activeDate = String(activeSession.routeDate || activeSession.arrivalDate || activeSession.endTime || activeSession.startTime || '').slice(0, 10);
         const normActive = normalizeMapCode(activeSession.routeMap).toUpperCase();
         const targetMemberMaps = (activeSession.unifiedMaps && activeSession.unifiedMaps.length > 0)
           ? activeSession.unifiedMaps.map(m => normalizeMapCode(m).toUpperCase())
@@ -7445,7 +7601,7 @@ export default function FiscalView({
           const sameMap = normA === normActive || a.routeMap.trim().toUpperCase() === activeSession.routeMap.trim().toUpperCase() ||
             targetMemberMaps.includes(normA) ||
             (a.unifiedMaps && a.unifiedMaps.some(m => targetMemberMaps.includes(normalizeMapCode(m).toUpperCase())));
-          const aDate = a.routeDate || a.arrivalDate || a.endTime?.split('T')[0] || a.startTime?.split('T')[0];
+          const aDate = String(a.routeDate || a.arrivalDate || a.endTime || a.startTime || '').slice(0, 10);
           const sameDate = !activeDate || !aDate || activeDate === aDate;
 
           if (sameMap && sameDate && (a.status === 'conferido_fisico' || a.status === 'recontagem_finalizada' || a.status === 'em_aberto' || a.status === 'reconferencia')) {
@@ -7456,7 +7612,10 @@ export default function FiscalView({
               closedAt: now,
               baixaConcluida: true,
               reopened: false,
+              reopenedAt: undefined,
               reopeningRequested: false,
+              reopeningRequestDate: undefined,
+              reopeningRequestUser: undefined,
               updatedAt: now,
               lastUpdatedBy: currentUser.name
             };
@@ -8826,11 +8985,13 @@ export default function FiscalView({
                           }
                         });
 
-                        // 1. Update imported routes with explicit deletion IDs/keys
+                        // 1. Update imported routes with explicit deletion IDs/keys (never erase pernoite maps from other dates)
                         const shouldDeleteRoute = (r: ImportedRoute) => {
+                          const rDate = String(r.routeDate || '').slice(0, 10);
+                          if (rDate && rDate !== routeImportDate) return false;
                           const rMapNorm = normalizeMapCode(r.routeMap).toUpperCase();
                           const rMapUpper = (r.routeMap || '').toUpperCase().trim();
-                          return r.routeDate === routeImportDate || mapsNormToDelete.has(rMapNorm) || mapsUpperToDelete.has(rMapUpper);
+                          return rDate === routeImportDate || (!rDate && (mapsNormToDelete.has(rMapNorm) || mapsUpperToDelete.has(rMapUpper)));
                         };
                         const deletedRoutesList = (importedRoutes || []).filter(shouldDeleteRoute);
                         const deletedRouteDocIds = deletedRoutesList.map(r => getDocIdForCollection('importedRoutes', r));
@@ -8841,15 +9002,17 @@ export default function FiscalView({
                           onSaveImportedRoutes(updatedRoutes);
                         }
 
-                        // 2. Update audits
+                        // 2. Update audits (scoped to the selected date so prior-day pernoite audits remain intact)
                         let updatedAudits = audits || [];
                         let deletedAuditIds: string[] = [];
                         if (onSaveAudits && audits) {
                           const shouldDeleteAudit = (a: AuditSession) => {
+                            const aDate = String(a.routeDate || a.arrivalDate || '').slice(0, 10);
+                            if (aDate && aDate !== routeImportDate) return false;
                             const aMapNorm = normalizeMapCode(a.routeMap).toUpperCase();
                             const aMapUpper = (a.routeMap || '').toUpperCase().trim();
                             const aPlateUpper = (a.plate || '').toUpperCase().trim();
-                            const isDateMatch = a.arrivalDate === routeImportDate;
+                            const isDateMatch = aDate === routeImportDate;
                             const isMapMatch = mapsNormToDelete.has(aMapNorm) || mapsUpperToDelete.has(aMapUpper);
                             const isPlateMatch = aPlateUpper && platesToDelete.has(aPlateUpper);
                             return Boolean(isDateMatch || isMapMatch || isPlateMatch);
@@ -9877,7 +10040,12 @@ export default function FiscalView({
                 const standaloneActiveAudits = audits.filter(a => {
                   if (a.status !== 'em_aberto' && a.status !== 'reconferencia') return false;
                   if (!a.reopened && (a.pdfDownloaded || a.surplusFlowStatus === 'BAIXADO')) return false;
-                  if (monitorOnlySelectedDay && getAuditBoardDate(a) !== effectiveMonitorDate) return false;
+                  if (monitorOnlySelectedDay) {
+                    const ad = getAuditBoardDate(a);
+                    const isToday = ad === effectiveMonitorDate;
+                    const isPrevDayPernoite = Boolean(previousMonitorDate && ad === previousMonitorDate && isBoardAuditPernoite(a));
+                    if (!a.reopened && !isToday && !isPrevDayPernoite) return false;
+                  }
                   const aNorm = normalizeMapCode(a.routeMap).toUpperCase();
                   const isDirectlyInWorking = workingRoutes.some(r => normalizeMapCode(r.routeMap).toUpperCase() === aNorm);
                   return !isDirectlyInWorking;
@@ -9908,8 +10076,7 @@ export default function FiscalView({
                             const isConferindo = route.status === 'conferindo';
                             const isEmAnalise = route.status === 'em_analise';
                             const isReconferir = route.status === 'reconferir';
-                            const workingPernoiteKeys = buildActivePernoiteKeys(workingRoutes, returnForecasts, audits);
-                            const isWorkPernoite = isRoutePernoiteActive(route, workingPernoiteKeys);
+                            const isWorkPernoite = isBoardRoutePernoite(route);
 
                             let badgeColor = "bg-red-100 text-red-800 border-red-200";
                             let statusText = "Pendente";
@@ -10105,15 +10272,22 @@ export default function FiscalView({
                       const wasReaudited = (audit.history || []).some(h => h.action.includes('Reconferência'));
                       return (
                         <div key={audit.id} className={`p-3 rounded-xl border hover:border-indigo-300 transition-all space-y-2.5 text-xxs flex flex-col justify-between ${
-                          audit.isPernoite 
-                            ? 'bg-purple-50/50 border-purple-300 ring-1 ring-purple-200' 
-                            : 'bg-slate-50/60 border-slate-200'
+                          audit.reopened
+                            ? 'bg-amber-50/70 border-amber-400 ring-1 ring-amber-300'
+                            : audit.isPernoite
+                              ? 'bg-purple-50/50 border-purple-300 ring-1 ring-purple-200'
+                              : 'bg-slate-50/60 border-slate-200'
                         }`}>
                           <div className="space-y-1.5">
                             <div className="flex justify-between items-start">
                               <div>
-                                <div className="flex items-center space-x-2">
+                                <div className="flex items-center space-x-2 flex-wrap gap-y-1">
                                   <span className="font-extrabold text-slate-900 font-sans block text-sm">{audit.routeMap}</span>
+                                  {audit.reopened && (
+                                    <span className="bg-amber-200 text-amber-900 text-[8px] font-black px-1.5 py-0.5 rounded border border-amber-400 uppercase tracking-wider">
+                                      🔓 Reaberto
+                                    </span>
+                                  )}
                                   {audit.isPernoite && (
                                     <span className="bg-purple-100 text-purple-800 text-[8px] font-extrabold px-1.5 py-0.5 rounded border border-purple-300 flex items-center space-x-0.5">
                                       <Moon className="h-2.5 w-2.5 text-purple-600 fill-purple-600" />
@@ -10121,7 +10295,12 @@ export default function FiscalView({
                                     </span>
                                   )}
                                 </div>
-                                <span className="font-mono text-[9px] text-slate-400">Placa: {audit.plate}</span>
+                                <span className="font-mono text-[9px] text-slate-400 block">Placa: {audit.plate}</span>
+                                {getAuditBoardDate(audit) && (
+                                  <span className="font-mono text-[9px] text-slate-500 block">
+                                    Data Rota: {getAuditBoardDate(audit).split('-').reverse().join('/')}
+                                  </span>
+                                )}
                               </div>
                               <div className="flex flex-col items-end gap-1">
                                 <div className="flex items-center space-x-1">
@@ -10142,11 +10321,13 @@ export default function FiscalView({
                                     <span>{audit.isPernoite ? 'Pernoite' : '+ Pernoite'}</span>
                                   </button>
                                   <span className={`text-[8px] font-bold uppercase px-1.5 py-0.5 rounded border ${
-                                    wasReaudited 
-                                      ? 'bg-purple-100 text-purple-800 border-purple-200' 
-                                      : 'bg-emerald-100 text-emerald-800 border-emerald-200'
+                                    audit.reopened
+                                      ? 'bg-amber-100 text-amber-900 border-amber-300'
+                                      : wasReaudited 
+                                        ? 'bg-purple-100 text-purple-800 border-purple-200' 
+                                        : 'bg-emerald-100 text-emerald-800 border-emerald-200'
                                   }`}>
-                                    {wasReaudited ? '♻️ Reconferido' : 'Conferido'}
+                                    {audit.reopened ? 'Ajuste Fiscal' : wasReaudited ? '♻️ Reconferido' : 'Conferido'}
                                   </span>
                                 </div>
                                 {(() => {

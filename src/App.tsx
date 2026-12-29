@@ -722,7 +722,7 @@ export default function App() {
         !other.reopeningRequested &&
         !other.reopened;
       if (!isFinished) continue;
-      const otherDate = other.arrivalDate || other.routeDate || other.endTime?.split('T')[0] || other.startTime?.split('T')[0];
+      const otherDate = String(other.arrivalDate || other.routeDate || other.endTime || other.startTime || '').slice(0, 10);
       if (!otherDate) continue;
       const maps = new Set<string>();
       const normOther = normalizeMapCode(other.routeMap).toUpperCase();
@@ -745,7 +745,7 @@ export default function App() {
     return cleanedList.map(a => {
       const isPendingStatus = a.status === 'conferido_fisico' || a.status === 'recontagem_finalizada' || a.status === 'em_aberto' || a.status === 'reconferencia';
       if (isPendingStatus && !a.reopeningRequested && !a.reopened) {
-        const aDate = a.arrivalDate || a.routeDate || a.endTime?.split('T')[0] || a.startTime?.split('T')[0];
+        const aDate = String(a.arrivalDate || a.routeDate || a.endTime || a.startTime || '').slice(0, 10);
         const normMap = normalizeMapCode(a.routeMap).toUpperCase();
         if (!normMap || !aDate) return a;
 
@@ -852,7 +852,7 @@ export default function App() {
       const isClosed = !isPendingOrOpen && isAuditFinalized(a);
       if (!isPendingOrOpen && !isClosed) continue;
 
-      const aDate = a.routeDate || a.arrivalDate || a.endTime?.split('T')[0] || a.startTime?.split('T')[0] || '';
+      const aDate = String(a.routeDate || a.arrivalDate || a.endTime || a.startTime || '').slice(0, 10);
       const mapCodes = new Set<string>();
       const aNorm = normalizeMapCode(a.routeMap).toUpperCase();
       if (aNorm) mapCodes.add(aNorm);
@@ -873,14 +873,15 @@ export default function App() {
 
     return list.filter(Boolean).map(r => {
       const normMap = normalizeMapCode(r.routeMap).toUpperCase();
+      const rDateNorm = String(r.routeDate || '').slice(0, 10);
       const activeDates = activeAuditDatesByMap.get(normMap);
       const hasActiveAudit = activeDates
-        ? activeDates.some(aDate => !r.routeDate || !aDate || aDate === r.routeDate)
+        ? activeDates.some(aDate => !rDateNorm || !aDate || aDate === rDateNorm)
         : false;
 
       const closedDates = !hasActiveAudit ? closedAuditDatesByMap.get(normMap) : undefined;
       const isClosedByAudit = closedDates
-        ? closedDates.some(aDate => !r.routeDate || !aDate || aDate === r.routeDate)
+        ? closedDates.some(aDate => !rDateNorm || !aDate || aDate === rDateNorm)
         : false;
 
       const nextStatus = isClosedByAudit ? ('fechado' as const) : r.status;
@@ -1990,7 +1991,7 @@ export default function App() {
         return newAudit;
       }
       const isExplicitLocalReopen =
-        (newAudit.reopened === true && !oldAudit?.reopened && (newAudit.history?.length || 0) > (oldAudit?.history?.length || 0)) ||
+        (newAudit.reopened === true && (!oldAudit?.reopened || newAudit.reopenedAt !== oldAudit?.reopenedAt) && (newAudit.history?.length || 0) > (oldAudit?.history?.length || 0)) ||
         (newAudit.reopeningRequested === true && !oldAudit?.reopeningRequested);
       if (oldAudit && isAuditFinalized(oldAudit) && !isAuditFinalized(newAudit) && !canRegressFinalizedAudit(oldAudit, newAudit) && !isExplicitLocalReopen) {
         return oldAudit;
@@ -2607,6 +2608,7 @@ export default function App() {
             zeroBreakDeclarations={zeroBreakDeclarations}
             onSaveLigaData={handleSaveLigaData}
             onRefreshMaps={handleRefreshMaps}
+            onTabChange={setActiveTab}
           />
         )}
 
