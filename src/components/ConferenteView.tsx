@@ -1146,8 +1146,20 @@ export default function ConferenteView({
           return;
         }
 
-        // If Fiscal sent this map back to reconferencia while Conferente had it open, sync immediately preserving original counts
-        if (currentInAudits.status === 'reconferencia' && activeSession.status !== 'reconferencia') {
+        // If Fiscal sent this map back to reconferencia (including a 2nd/subsequent recount cycle) while Conferente had it open, sync immediately preserving original counts
+        const getReqCycle = (s: AuditSession) => {
+          const explicit = typeof s.recountCount === 'number' && !isNaN(s.recountCount) ? s.recountCount : 0;
+          const histCount = (s.history || []).filter(h => {
+            const act = String(h?.action || '').toLowerCase();
+            return act.includes('reconferência solicitada') || act.includes('reconferencia solicitada') || act.includes('recontagem solicitada');
+          }).length;
+          return Math.max(explicit, histCount);
+        };
+        const isNewRecountCycle = currentInAudits.status === 'reconferencia' && (
+          activeSession.status !== 'reconferencia' ||
+          getReqCycle(currentInAudits) > getReqCycle(activeSession)
+        );
+        if (isNewRecountCycle) {
           const syncedItems = (currentInAudits.items || []).map(item => ({
             ...item,
             rePhysicalQty: item.rePhysicalQty !== undefined ? item.rePhysicalQty : item.physicalQty
@@ -3687,11 +3699,12 @@ export default function ConferenteView({
         (matchingAudit as any).surplusFlowStatus === 'BAIXADO'
       );
       const isReopeningReq = matchingAudit?.reopeningRequested === true;
+      const isReconRequested = matchingAudit?.status === 'reconferencia';
       const isSubmittedToFiscal = matchingAudit && (matchingAudit.status === 'conferido_fisico' || matchingAudit.status === 'recontagem_finalizada');
-      const isClosed = (isClosedInAuditsFlag || (route.status as string) === 'fechado' || isFinalizedInAudit) && !isReopeningReq;
+      const isClosed = (isClosedInAuditsFlag || (route.status as string) === 'fechado' || isFinalizedInAudit) && !isReopeningReq && !isReconRequested;
 
-      // Only include routes that are truly open/pending for physical count
-      if ((!isClosed && !isSubmittedToFiscal && (route.status as string) !== 'em_analise') || isReopeningReq) {
+      // Only include routes that are truly open/pending for physical count (or explicitly requested for recount!)
+      if ((!isClosed && !isSubmittedToFiscal && (route.status as string) !== 'em_analise') || isReopeningReq || isReconRequested) {
         processedMaps.add(routeMapUpper);
         processedMaps.add(routeMapNorm);
         
@@ -4298,7 +4311,11 @@ export default function ConferenteView({
                             ) : isReconferindo ? (
                               <span className="bg-red-600 text-white text-xxs font-bold uppercase tracking-wider px-2 py-0.5 rounded border border-red-500 animate-pulse flex items-center space-x-1">
                                 <AlertTriangle className="h-3 w-3" />
-                                <span>RECONFERÊNCIA COMPULSÓRIA</span>
+                                <span>
+                                  {audit.recountCount && audit.recountCount > 1
+                                    ? `RECONFERÊNCIA COMPULSÓRIA #${audit.recountCount}`
+                                    : 'RECONFERÊNCIA COMPULSÓRIA'}
+                                </span>
                               </span>
                             ) : (
                               <span className="bg-amber-100 text-amber-800 text-xxs font-bold uppercase tracking-wider px-2 py-0.5 rounded border border-amber-200">

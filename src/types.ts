@@ -132,6 +132,8 @@ export interface AuditSession {
   }[];
   
   reconciliationNotes?: string;
+  recountCount?: number;        // Monotonic recount cycle counter (immune to mobile/PC clock skew)
+  recountRequestedAt?: string;  // ISO timestamp of latest Fiscal recount request
   pdfDownloaded?: boolean;
   closedAt?: string;
   baixaConcluida?: boolean;

@@ -319,6 +319,14 @@ interface FiscalViewProps {
     zeroBreakDeclarations?: ZeroBreakDeclaration[];
   }) => void;
   onRefreshMaps?: () => Promise<void>;
+  onSubmitAuditBundle?: (bundle: {
+    audits: AuditSession[];
+    alerts?: FiscalAlert[];
+    importedRoutes?: ImportedRoute[];
+    targetAudit: AuditSession;
+    targetRoutes?: ImportedRoute[];
+    newAlert?: FiscalAlert | null;
+  }) => Promise<{ ok: boolean; firestoreOk: boolean; serverOk: boolean; firestoreBlocked: boolean }>;
 }
 
 function splitCsvLine(line: string, sep: string): string[] {
@@ -866,7 +874,8 @@ export default function FiscalView({
   safetyReports = [],
   zeroBreakDeclarations = [],
   onSaveLigaData,
-  onRefreshMaps
+  onRefreshMaps,
+  onSubmitAuditBundle
 }: FiscalViewProps) {
   // Navigation / Workspace selection
   const [activeSession, setActiveSession] = useState<AuditSession | null>(null);
@@ -7370,16 +7379,24 @@ export default function FiscalView({
         rePhysicalQty: asset.rePhysicalQty !== undefined ? asset.rePhysicalQty : asset.physicalQty
       }));
 
+      const prevRecountFromHistory = (activeSession.history || []).filter(h => {
+        const act = String(h?.action || '').toLowerCase();
+        return act.includes('reconferência solicitada') || act.includes('reconferencia solicitada') || act.includes('recontagem solicitada');
+      }).length;
+      const nextRecountCount = Math.max(Number(activeSession.recountCount) || 0, prevRecountFromHistory) + 1;
+
       const updatedSession: AuditSession = {
         ...activeSession,
         items: updatedItems,
         assets: updatedAssets,
         status: 'reconferencia',
         reconciliationNotes: reconciliationNotes.trim(),
+        recountCount: nextRecountCount,
+        recountRequestedAt: now,
         updatedAt: now,
         lastUpdatedBy: currentUser.name,
         history: [
-          ...activeSession.history,
+          ...(activeSession.history || []),
           {
             timestamp: now,
             action: 'Reconferência Solicitada',
@@ -7389,7 +7406,9 @@ export default function FiscalView({
         ]
       };
 
-      const updatedAudits = audits.map(a => a.id === activeSession.id ? updatedSession : a);
+      const updatedAudits = audits.some(a => a.id === activeSession.id)
+        ? audits.map(a => a.id === activeSession.id ? updatedSession : a)
+        : [updatedSession, ...audits];
 
       // Trigger alert for the Conferente that a recount has been requested
       let newAlert: FiscalAlert | null = null;
@@ -7402,18 +7421,18 @@ export default function FiscalView({
           status: 'recontagem_solicitada' as const,
           timestamp: now,
           read: false,
-          title: 'Reconferência Solicitada',
+          title: `Reconferência Solicitada (#${nextRecountCount})`,
           message: `O auxiliar de logística ${currentUser.name} solicitou recontagem para o mapa ${activeSession.routeMap} (${activeSession.plate}). Motivo: ${reconciliationNotes.trim()}`,
           targetRole: 'conferente'
         };
         updatedAlerts = [newAlert, ...fiscalAlerts];
       }
 
-      // Also set corresponding imported route's status to 'reconferir' with normalized map matching
+      // Also set corresponding imported route's status to 'reconferir' with normalized map & date matching
       const matchedUpdatedRoutes: ImportedRoute[] = [];
       let updatedRoutes = importedRoutes;
       if (onSaveImportedRoutes && importedRoutes) {
-        const activeDate = activeSession.routeDate || activeSession.arrivalDate || activeSession.endTime?.split('T')[0] || activeSession.startTime?.split('T')[0];
+        const activeDate = String(activeSession.routeDate || activeSession.arrivalDate || activeSession.endTime || activeSession.startTime || '').slice(0, 10);
         const normActive = normalizeMapCode(activeSession.routeMap).toUpperCase();
         const targetMaps = (activeSession.unifiedMaps && activeSession.unifiedMaps.length > 0)
           ? activeSession.unifiedMaps.map(m => normalizeMapCode(m).toUpperCase())
@@ -7422,7 +7441,8 @@ export default function FiscalView({
         updatedRoutes = importedRoutes.map(r => {
           const rNorm = normalizeMapCode(r.routeMap).toUpperCase();
           const isMatchedMap = rNorm === normActive || targetMaps.includes(rNorm) || r.routeMap.toUpperCase() === activeSession.routeMap.toUpperCase();
-          const sameDate = !r.routeDate || !activeDate || r.routeDate === activeDate;
+          const rDate = String(r.routeDate || '').slice(0, 10);
+          const sameDate = !rDate || !activeDate || rDate === activeDate;
           if (isMatchedMap && sameDate) {
             const updatedRoute: ImportedRoute = { ...r, status: 'reconferir' as const, updatedAt: now };
             matchedUpdatedRoutes.push(updatedRoute);
@@ -7432,32 +7452,48 @@ export default function FiscalView({
         });
       }
 
-      let syncRes = { ok: true, syncedToServer: true };
-      if (isClientFirebaseActive()) {
-        const batchOps: Array<{ colName: string; item: any }> = [
-          { colName: 'audits', item: updatedSession }
-        ];
-        if (newAlert) {
-          batchOps.push({ colName: 'fiscalAlerts', item: newAlert });
-        }
-        matchedUpdatedRoutes.forEach(r => batchOps.push({ colName: 'importedRoutes', item: r }));
-        syncRes = await saveTargetedBatchToFirestore(batchOps, 6000);
-      }
+      let serverOk = false;
+      let firestoreOk = false;
 
-      onSaveAudits(updatedAudits);
-      if (onSaveAlerts && newAlert) {
-        onSaveAlerts(updatedAlerts);
-      }
-      if (onSaveImportedRoutes && importedRoutes) {
-        onSaveImportedRoutes(updatedRoutes);
+      if (onSubmitAuditBundle) {
+        const bundleRes = await onSubmitAuditBundle({
+          audits: updatedAudits,
+          alerts: newAlert ? updatedAlerts : undefined,
+          importedRoutes: importedRoutes ? updatedRoutes : undefined,
+          targetAudit: updatedSession,
+          targetRoutes: matchedUpdatedRoutes,
+          newAlert
+        });
+        serverOk = bundleRes.serverOk;
+        firestoreOk = bundleRes.firestoreOk;
+      } else {
+        if (isClientFirebaseActive()) {
+          const batchOps: Array<{ colName: string; item: any }> = [
+            { colName: 'audits', item: updatedSession }
+          ];
+          if (newAlert) {
+            batchOps.push({ colName: 'fiscalAlerts', item: newAlert });
+          }
+          matchedUpdatedRoutes.forEach(r => batchOps.push({ colName: 'importedRoutes', item: r }));
+          const syncRes = await saveTargetedBatchToFirestore(batchOps, 6000);
+          firestoreOk = Boolean(syncRes?.syncedToServer);
+          serverOk = firestoreOk;
+        }
+        onSaveAudits(updatedAudits);
+        if (onSaveAlerts && newAlert) {
+          onSaveAlerts(updatedAlerts);
+        }
+        if (onSaveImportedRoutes && importedRoutes) {
+          onSaveImportedRoutes(updatedRoutes);
+        }
       }
 
       setIsFinalizing(false);
 
-      if (syncRes.syncedToServer) {
-        alert(`Reconferência enviada com sucesso! O mapa ${activeSession.routeMap} já aparece imediatamente para o conferente com as quantidades originais preservadas.`);
+      if (serverOk || firestoreOk) {
+        alert(`Reconferência #${nextRecountCount} enviada com sucesso! O mapa ${activeSession.routeMap} foi travado em recontagem para o conferente com as quantidades originais preservadas e permanecerá lá mesmo após atualizar a tela.`);
       } else {
-        alert(`Reconferência registrada no aparelho! Assim que o sinal de internet estabilizar, ela aparecerá automaticamente para o conferente.`);
+        alert(`Reconferência #${nextRecountCount} registrada localmente na fila automática! Assim que o sinal estabilizar, ela será gravada no servidor e aparecerá automaticamente para o conferente.`);
       }
       setActiveSession(null);
       setReconciliationNotes('');

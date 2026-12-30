@@ -51,6 +51,25 @@ function getAuditDateKey(a: Partial<AuditSession>): string {
   return String(raw).slice(0, 10);
 }
 
+function getRecountRequestCount(a: Partial<AuditSession>): number {
+  const explicit = typeof a.recountCount === 'number' && !isNaN(a.recountCount) ? a.recountCount : 0;
+  const fromHistory = Array.isArray(a.history)
+    ? a.history.filter(h => {
+        const act = String(h?.action || '').toLowerCase();
+        return act.includes('reconferência solicitada') || act.includes('reconferencia solicitada') || act.includes('recontagem solicitada');
+      }).length
+    : 0;
+  return Math.max(explicit, fromHistory);
+}
+
+function getRecountFinishedCount(a: Partial<AuditSession>): number {
+  if (!Array.isArray(a.history)) return 0;
+  return a.history.filter(h => {
+    const act = String(h?.action || '').toLowerCase();
+    return act.includes('reconferência física finalizada') || act.includes('reconferencia fisica finalizada') || act.includes('recontagem física finalizada') || act.includes('recontagem fisica finalizada');
+  }).length;
+}
+
 function getAuditScoreForMerge(a: Partial<AuditSession>): number {
   let score = 0;
   if (!a.isEstimated) score += 100;
@@ -162,6 +181,12 @@ export function mergeHistoricalDbDatasets(
     if (existingById) {
       // Never downgrade real physical audit to estimated audit
       if (!existingById.isEstimated && normalizedAudit.isEstimated) return;
+      const exReq = getRecountRequestCount(existingById);
+      const normReq = getRecountRequestCount(normalizedAudit);
+      if (normReq > exReq && existingById.status !== 'finalizado_ok' && existingById.status !== 'finalizado_divergente') {
+        auditsById.set(id, normalizedAudit);
+        return;
+      }
       if (getAuditScoreForMerge(normalizedAudit) > getAuditScoreForMerge(existingById)) {
         auditsById.set(id, normalizedAudit);
       }
@@ -505,10 +530,51 @@ export function mergeIncrementalDbUpdate(
       const exScore = getAuditScoreForMerge(ex);
       const incScore = getAuditScoreForMerge(inc);
 
+      const exReqCount = getRecountRequestCount(ex);
+      const incReqCount = getRecountRequestCount(inc);
+      const exFinCount = getRecountFinishedCount(ex);
+      const incFinCount = getRecountFinishedCount(inc);
+
+      // Recount lifecycle precedence (immune to mobile/PC clock skew!)
+      // 1. Incoming carries a strictly newer Fiscal recount request -> ALWAYS accept
+      if (incReqCount > exReqCount && !isAuditClosedLike(ex)) {
+        resultMap.set(inc.id, inc);
+        return;
+      }
+      // 2. Existing carries a strictly newer Fiscal recount request -> NEVER let an older copy overwrite it
+      if (exReqCount > incReqCount && !isAuditClosedLike(inc)) {
+        resultMap.set(inc.id, ex);
+        return;
+      }
+      // 3. Same recount cycle: Conferente completed recount -> ALWAYS accept even if phone clock is behind Fiscal PC
+      if (incReqCount === exReqCount && incFinCount > exFinCount) {
+        resultMap.set(inc.id, inc);
+        return;
+      }
+      // 4. Same recount cycle: do NOT let a stale reconferencia overwrite an already completed recount
+      if (incReqCount === exReqCount && exFinCount > incFinCount && inc.status === 'reconferencia') {
+        resultMap.set(inc.id, ex);
+        return;
+      }
+      // 5. Never let a stale 1st-conference retry overwrite an active reconferencia
+      if (ex.status === 'reconferencia' && inc.status === 'conferido_fisico' && !inc.reopened && !inc.reopeningRequested) {
+        resultMap.set(inc.id, ex);
+        return;
+      }
+      // 6. Legacy fallback: explicit reconferencia request from conferido_fisico without recountCount increment
+      if (
+        (ex.status === 'conferido_fisico' || ex.status === 'recontagem_finalizada') &&
+        inc.status === 'reconferencia' &&
+        (incReqCount > exReqCount || (inc.history?.length || 0) > (ex.history?.length || 0) || (incUpdated && exUpdated && incUpdated >= exUpdated))
+      ) {
+        resultMap.set(inc.id, inc);
+        return;
+      }
+
       const exIsSubmitted = ex.status === 'conferido_fisico' || ex.status === 'recontagem_finalizada';
-      const incIsOpen = inc.status === 'em_aberto' || inc.status === 'reconferencia';
-      // Never let a stale open draft overwrite an already-submitted physical conference unless explicitly reopened/recounted
-      if (exIsSubmitted && incIsOpen && !inc.reopened && !inc.reopeningRequested) {
+      const incIsPlainOpenDraft = inc.status === 'em_aberto';
+      // Never let a stale em_aberto draft overwrite an already-submitted physical conference unless explicitly reopened
+      if (exIsSubmitted && incIsPlainOpenDraft && !inc.reopened && !inc.reopeningRequested) {
         resultMap.set(inc.id, ex);
         return;
       }
@@ -599,6 +665,53 @@ export function mergeIncrementalDbUpdate(
       if (deletedRouteIds && r.id && deletedRouteIds.has(String(r.id).trim())) return false;
       if (deletedRouteKeys && deletedRouteKeys.has(k)) return false;
       return true;
+    });
+  }
+
+  // Keep non-closed importedRoute statuses aligned with authoritative merged audits (fixes reconferir <-> em_analise drift under clock skew)
+  if (Array.isArray(nextDb.importedRoutes) && Array.isArray(nextDb.audits)) {
+    const reconMapDates = new Set<string>();
+    const reconMapsNoDate = new Set<string>();
+    const submittedMapDates = new Set<string>();
+    const submittedMapsNoDate = new Set<string>();
+
+    nextDb.audits.forEach((a: AuditSession) => {
+      if (!a || isAuditClosedLike(a) || a.reopeningRequested) return;
+      const d = getAuditDateKey(a);
+      const codes = new Set<string>();
+      const mainNorm = normalizeMapCode(a.routeMap || '').toUpperCase();
+      if (mainNorm) codes.add(mainNorm);
+      (a.unifiedMaps || []).forEach(m => {
+        const nm = normalizeMapCode(m).toUpperCase();
+        if (nm) codes.add(nm);
+      });
+      if (a.status === 'reconferencia') {
+        codes.forEach(c => {
+          if (d) reconMapDates.add(`${c}_${d}`);
+          else reconMapsNoDate.add(c);
+        });
+      } else if (a.status === 'conferido_fisico' || a.status === 'recontagem_finalizada') {
+        codes.forEach(c => {
+          if (d) submittedMapDates.add(`${c}_${d}`);
+          else submittedMapsNoDate.add(c);
+        });
+      }
+    });
+
+    nextDb.importedRoutes = nextDb.importedRoutes.map((r: ImportedRoute) => {
+      if (!r || r.status === 'fechado') return r;
+      const code = normalizeMapCode(r.routeMap || '').toUpperCase();
+      if (!code) return r;
+      const rDate = String(r.routeDate || '').slice(0, 10);
+      const isRecon = (rDate && reconMapDates.has(`${code}_${rDate}`)) || (!rDate && reconMapsNoDate.has(code));
+      if (isRecon && r.status !== 'reconferir') {
+        return { ...r, status: 'reconferir' as const };
+      }
+      const isSubmitted = !isRecon && ((rDate && submittedMapDates.has(`${code}_${rDate}`)) || (!rDate && submittedMapsNoDate.has(code)));
+      if (isSubmitted && r.status === 'reconferir') {
+        return { ...r, status: 'em_analise' as const };
+      }
+      return r;
     });
   }
 

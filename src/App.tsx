@@ -844,6 +844,8 @@ export default function App() {
 
     // Pre-index audits by normalized map code in O(N) instead of O(M * N) nested .some() loops
     const activeAuditDatesByMap = new Map<string, string[]>();
+    const reconAuditDatesByMap = new Map<string, string[]>();
+    const submittedAuditDatesByMap = new Map<string, string[]>();
     const closedAuditDatesByMap = new Map<string, string[]>();
 
     for (const a of effectiveAudits) {
@@ -868,6 +870,15 @@ export default function App() {
         const arr = targetIndex.get(code);
         if (arr) arr.push(aDate);
         else targetIndex.set(code, [aDate]);
+        if (a.status === 'reconferencia' && !a.reopeningRequested) {
+          const rArr = reconAuditDatesByMap.get(code);
+          if (rArr) rArr.push(aDate);
+          else reconAuditDatesByMap.set(code, [aDate]);
+        } else if ((a.status === 'conferido_fisico' || a.status === 'recontagem_finalizada') && !a.reopeningRequested) {
+          const sArr = submittedAuditDatesByMap.get(code);
+          if (sArr) sArr.push(aDate);
+          else submittedAuditDatesByMap.set(code, [aDate]);
+        }
       });
     }
 
@@ -884,7 +895,25 @@ export default function App() {
         ? closedDates.some(aDate => !rDateNorm || !aDate || aDate === rDateNorm)
         : false;
 
-      const nextStatus = isClosedByAudit ? ('fechado' as const) : r.status;
+      const reconDates = reconAuditDatesByMap.get(normMap);
+      const isReconByAudit = reconDates
+        ? reconDates.some(aDate => !rDateNorm || !aDate || aDate === rDateNorm)
+        : false;
+
+      const submittedDates = !isReconByAudit ? submittedAuditDatesByMap.get(normMap) : undefined;
+      const isSubmittedByAudit = submittedDates
+        ? submittedDates.some(aDate => !rDateNorm || !aDate || aDate === rDateNorm)
+        : false;
+
+      let nextStatus = r.status;
+      if (isClosedByAudit) {
+        nextStatus = 'fechado';
+      } else if (isReconByAudit && r.status !== 'fechado') {
+        nextStatus = 'reconferir';
+      } else if (isSubmittedByAudit && r.status === 'reconferir') {
+        nextStatus = 'em_analise';
+      }
+
       if (r.routeMap === normalizeMapCode(r.routeMap) && r.status === nextStatus && r.importedAt && r.updatedAt) {
         return r;
       }
@@ -991,6 +1020,7 @@ export default function App() {
       case 'sobra_alinhada':
       case 'conferido_fisico': return 3;
       case 'conferindo':
+      case 'reconferencia':
       case 'recontagem_solicitada': return 2;
       case 'pendente':
       default: return 1;
@@ -2609,6 +2639,7 @@ export default function App() {
             onSaveLigaData={handleSaveLigaData}
             onRefreshMaps={handleRefreshMaps}
             onTabChange={setActiveTab}
+            onSubmitAuditBundle={handleSubmitAuditBundle}
           />
         )}
 
