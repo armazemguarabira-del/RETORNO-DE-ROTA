@@ -56,6 +56,21 @@ function getAuditDateKey(a) {
   const raw = a.arrivalDate || a.routeDate || a.endTime || a.startTime || "";
   return String(raw).slice(0, 10);
 }
+function getRecountRequestCount(a) {
+  const explicit = typeof a.recountCount === "number" && !isNaN(a.recountCount) ? a.recountCount : 0;
+  const fromHistory = Array.isArray(a.history) ? a.history.filter((h) => {
+    const act = String(h?.action || "").toLowerCase();
+    return act.includes("reconfer\xEAncia solicitada") || act.includes("reconferencia solicitada") || act.includes("recontagem solicitada");
+  }).length : 0;
+  return Math.max(explicit, fromHistory);
+}
+function getRecountFinishedCount(a) {
+  if (!Array.isArray(a.history)) return 0;
+  return a.history.filter((h) => {
+    const act = String(h?.action || "").toLowerCase();
+    return act.includes("reconfer\xEAncia f\xEDsica finalizada") || act.includes("reconferencia fisica finalizada") || act.includes("recontagem f\xEDsica finalizada") || act.includes("recontagem fisica finalizada");
+  }).length;
+}
 function getAuditScoreForMerge(a) {
   let score = 0;
   if (!a.isEstimated) score += 100;
@@ -136,6 +151,12 @@ function mergeHistoricalDbDatasets(primaryRaw, backupRaw, retroRaw) {
     const existingById = auditsById.get(id);
     if (existingById) {
       if (!existingById.isEstimated && normalizedAudit.isEstimated) return;
+      const exReq = getRecountRequestCount(existingById);
+      const normReq = getRecountRequestCount(normalizedAudit);
+      if (normReq > exReq && existingById.status !== "finalizado_ok" && existingById.status !== "finalizado_divergente") {
+        auditsById.set(id, normalizedAudit);
+        return;
+      }
       if (getAuditScoreForMerge(normalizedAudit) > getAuditScoreForMerge(existingById)) {
         auditsById.set(id, normalizedAudit);
       }
@@ -387,9 +408,37 @@ function mergeIncrementalDbUpdate(currentRaw = {}, incomingRaw = {}) {
       const incUpdated = inc.updatedAt || inc.endTime || inc.startTime || "";
       const exScore = getAuditScoreForMerge(ex);
       const incScore = getAuditScoreForMerge(inc);
+      const exReqCount = getRecountRequestCount(ex);
+      const incReqCount = getRecountRequestCount(inc);
+      const exFinCount = getRecountFinishedCount(ex);
+      const incFinCount = getRecountFinishedCount(inc);
+      if (incReqCount > exReqCount && !isAuditClosedLike(ex)) {
+        resultMap.set(inc.id, inc);
+        return;
+      }
+      if (exReqCount > incReqCount && !isAuditClosedLike(inc)) {
+        resultMap.set(inc.id, ex);
+        return;
+      }
+      if (incReqCount === exReqCount && incFinCount > exFinCount) {
+        resultMap.set(inc.id, inc);
+        return;
+      }
+      if (incReqCount === exReqCount && exFinCount > incFinCount && inc.status === "reconferencia") {
+        resultMap.set(inc.id, ex);
+        return;
+      }
+      if (ex.status === "reconferencia" && inc.status === "conferido_fisico" && !inc.reopened && !inc.reopeningRequested) {
+        resultMap.set(inc.id, ex);
+        return;
+      }
+      if ((ex.status === "conferido_fisico" || ex.status === "recontagem_finalizada") && inc.status === "reconferencia" && (incReqCount > exReqCount || (inc.history?.length || 0) > (ex.history?.length || 0) || incUpdated && exUpdated && incUpdated >= exUpdated)) {
+        resultMap.set(inc.id, inc);
+        return;
+      }
       const exIsSubmitted = ex.status === "conferido_fisico" || ex.status === "recontagem_finalizada";
-      const incIsOpen = inc.status === "em_aberto" || inc.status === "reconferencia";
-      if (exIsSubmitted && incIsOpen && !inc.reopened && !inc.reopeningRequested) {
+      const incIsPlainOpenDraft = inc.status === "em_aberto";
+      if (exIsSubmitted && incIsPlainOpenDraft && !inc.reopened && !inc.reopeningRequested) {
         resultMap.set(inc.id, ex);
         return;
       }
@@ -464,6 +513,49 @@ function mergeIncrementalDbUpdate(currentRaw = {}, incomingRaw = {}) {
       if (deletedRouteIds && r.id && deletedRouteIds.has(String(r.id).trim())) return false;
       if (deletedRouteKeys && deletedRouteKeys.has(k)) return false;
       return true;
+    });
+  }
+  if (Array.isArray(nextDb.importedRoutes) && Array.isArray(nextDb.audits)) {
+    const reconMapDates = /* @__PURE__ */ new Set();
+    const reconMapsNoDate = /* @__PURE__ */ new Set();
+    const submittedMapDates = /* @__PURE__ */ new Set();
+    const submittedMapsNoDate = /* @__PURE__ */ new Set();
+    nextDb.audits.forEach((a) => {
+      if (!a || isAuditClosedLike(a) || a.reopeningRequested) return;
+      const d = getAuditDateKey(a);
+      const codes = /* @__PURE__ */ new Set();
+      const mainNorm = normalizeMapCode(a.routeMap || "").toUpperCase();
+      if (mainNorm) codes.add(mainNorm);
+      (a.unifiedMaps || []).forEach((m) => {
+        const nm = normalizeMapCode(m).toUpperCase();
+        if (nm) codes.add(nm);
+      });
+      if (a.status === "reconferencia") {
+        codes.forEach((c) => {
+          if (d) reconMapDates.add(`${c}_${d}`);
+          else reconMapsNoDate.add(c);
+        });
+      } else if (a.status === "conferido_fisico" || a.status === "recontagem_finalizada") {
+        codes.forEach((c) => {
+          if (d) submittedMapDates.add(`${c}_${d}`);
+          else submittedMapsNoDate.add(c);
+        });
+      }
+    });
+    nextDb.importedRoutes = nextDb.importedRoutes.map((r) => {
+      if (!r || r.status === "fechado") return r;
+      const code = normalizeMapCode(r.routeMap || "").toUpperCase();
+      if (!code) return r;
+      const rDate = String(r.routeDate || "").slice(0, 10);
+      const isRecon = rDate && reconMapDates.has(`${code}_${rDate}`) || !rDate && reconMapsNoDate.has(code);
+      if (isRecon && r.status !== "reconferir") {
+        return { ...r, status: "reconferir" };
+      }
+      const isSubmitted = !isRecon && (rDate && submittedMapDates.has(`${code}_${rDate}`) || !rDate && submittedMapsNoDate.has(code));
+      if (isSubmitted && r.status === "reconferir") {
+        return { ...r, status: "em_analise" };
+      }
+      return r;
     });
   }
   const collaborativeKeys = [
